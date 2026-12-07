@@ -1,4 +1,4 @@
-name: Apply Patches Properly
+name: Clean Deploy v0.7.8
 on: workflow_dispatch
 jobs:
   patch:
@@ -10,24 +10,24 @@ jobs:
         with:
           fetch-depth: 0
       - run: |
-          # 1. 過去のコミットから tricord-0.7.8.patch を取り出して退避
+          # 1. リポジトリ内の無改造ベース(TriCord-0.6.1)とパッチを退避
+          cp -rf TriCord-0.6.1 /tmp/clean_base
           git checkout 0e3311d -- tricord-0.7.8.patch
           mv tricord-0.7.8.patch /tmp/tricord-0.7.8.patch
 
-          # 2. 今の汚れたファイルを全削除（.github と .git は残す）
+          # 2. 現在のトップ階層をリセット（.git と .github は残す）
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
 
-          # 3. 公式 2b-zipper/TriCord の 0.6.1 ソースを取得して展開
-          curl -L https://github.com -o /tmp/0.6.1.zip || curl -L https://github.com -o /tmp/0.6.1.zip
-          unzip -q /tmp/0.6.1.zip -d /tmp/base
-          cp -rf /tmp/base/*/. .
-
-          # 4. まっさらな公式ソースに v0.7.8 パッチを適用
+          # 3. まっさらな 0.6.1 をトップへ展開し、v0.7.8 パッチを適用
+          cp -rf /tmp/clean_base/. .
+          rm -rf .github
+          git checkout HEAD -- .github
           patch -p2 < /tmp/tricord-0.7.8.patch
 
-          # 5. コミット＆プッシュ
+          # 4. バージョン確認とプッシュ
+          cat resources/AppInfo
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Clean deploy of v0.7.8 from official 0.6.1 base"
+          git commit -m "Deploy clean v0.7.8 source tree"
           git push
