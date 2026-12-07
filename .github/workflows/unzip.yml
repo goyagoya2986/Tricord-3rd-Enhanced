@@ -1,38 +1,21 @@
-name: Clean Deploy v0.7.8
+name: Finalize v0.7.8 Source
 on: workflow_dispatch
 jobs:
-  patch:
+  deploy:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - run: |
-          # 1. リポジトリ内の TriCord-0.6.1 とパッチを /tmp に退避
-          cp -rf TriCord-0.6.1 /tmp/TriCord-0.6.1
-          git checkout 0e3311d -- tricord-0.7.8.patch
-          mv tricord-0.7.8.patch /tmp/tricord-0.7.8.patch
-
-          # 2. /tmp の中で TriCord-0.6.1 に対して -p1 でパッチを適用
-          cd /tmp
-          patch -p1 < /tmp/tricord-0.7.8.patch
-
-          # 3. 今のトップ階層をリセット（.git と .github は残す）
-          cd "$GITHUB_WORKSPACE"
+          cp -rf TriCord-0.6.1 /tmp/src
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
-
-          # 4. パッチ適用済みの /tmp/TriCord-0.6.1 の中身をトップへコピー
-          cp -rf /tmp/TriCord-0.6.1/. .
+          cp -rf /tmp/src/. .
           rm -rf .github
           git checkout HEAD -- .github
-
-          # 5. バージョン確認とプッシュ
-          echo "=== Current AppInfo ==="
-          cat resources/AppInfo
+          sed -i 's/0\.7\.0/0.7.8/g; s/0\.6\.1/0.7.8/g' resources/AppInfo
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Deploy clean v0.7.8 source tree"
+          git commit -m "Deploy v0.7.8 source tree"
           git push
