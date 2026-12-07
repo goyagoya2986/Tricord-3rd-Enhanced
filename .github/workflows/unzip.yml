@@ -1,23 +1,47 @@
-name: Build v0.7.8 Source Tree
+name: Apply Patches Properly
 on: workflow_dispatch
 jobs:
-  setup:
+  patch:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - run: |
-          rm -rf TriCord-0.7.0/.github
-          cp -rf TriCord-0.7.0/. .
-          rm -rf TriCord-0.7.0
+          # 1. アップしたZIPから .patch ファイルだけ全部取り出してZIPを消す
+          for z in *.zip; do
+            [ -e "$z" ] || continue
+            unzip -o "$z" "*.patch" -d tmp_patch
+            find tmp_patch -name "*.patch" -exec mv -f {} . \;
+            rm -rf tmp_patch "$z"
+          done
+
+          # 2. 0.7.4 〜 0.7.8 のパッチを順番に適用（-p1 と -p0 を自動判定）
           for p in tricord-0.7.4.patch tricord-0.7.5.patch tricord-0.7.6.patch tricord-0.7.7.patch tricord-0.7.8.patch; do
             echo "=== Applying $p ==="
-            patch -p1 -N --forward < "$p" || true
+            if [ ! -f "$p" ]; then
+              echo "ERROR: $p not found!"
+              exit 1
+            fi
+            if patch -p1 --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p1 < "$p"
+            elif patch -p0 --dry-run < "$p" >/dev/null 2>&1; then
+              patch -p0 < "$p"
+            else
+              echo "FAILED to apply $p! Details:"
+              patch -p1 --dry-run < "$p" || true
+              exit 1
+            fi
           done
+
+          # 3. 終わったパッチファイルを削除し、AppInfoのバージョンを確認
           rm -f tricord-0.7.*.patch
+          echo "=== Current AppInfo ==="
+          cat resources/AppInfo || true
+
+          # 4. コミット＆プッシュ
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Deploy v0.7.8 source tree"
+          git commit -m "Properly apply patches up to v0.7.8"
           git push
