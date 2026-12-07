@@ -1,16 +1,46 @@
-name: Reset Repository
+name: Deploy Exact v0.7.8 Source
 on: workflow_dispatch
 jobs:
-  reset:
+  deploy:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - run: |
-          find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+
+      - name: Checkout patch repo (Tricord-3rd)
+        uses: actions/checkout@v4
+        with:
+          repository: goyagoya2986/Tricord-3rd
+          path: patch-repo
+
+      - name: Checkout upstream TriCord v0.6.1
+        uses: actions/checkout@v4
+        with:
+          repository: 2b-zipper/TriCord
+          ref: v0.6.1
+          path: TriCord
+
+      - name: Apply v0.7.8 patch (exact same logic as build.yml)
+        run: |
+          patch_file=$(ls patch-repo/tricord-*.patch | sort -V | tail -n 1)
+          echo "Using $patch_file"
+          cd TriCord
+          patch -p2 < "../$patch_file"
+          echo "=== AppInfo ==="
+          cat resources/AppInfo
+
+      - name: Copy to target-repo and push
+        run: |
+          rm -rf TriCord/.git TriCord/.github
+          cp -rf TriCord/. target-repo/
+          cp -f patch-repo/README.md target-repo/ || true
+          cd target-repo
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Reset repository files"
+          git commit -m "Deploy clean v0.7.8 source tree from upstream v0.6.1 + patch"
           git push
