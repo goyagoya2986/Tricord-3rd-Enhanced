@@ -20,9 +20,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install required 3DS libraries and CIA tools
+      - name: Install CIA tools (bannertool & makerom)
         run: |
-          dkp-pacman -Syu --noconfirm --needed 3ds-opusfile 3ds-libopus
           apt-get update && apt-get install -y git cmake build-essential
           git clone --recursive https://github.com /tmp/bannertool
           make -C /tmp/bannertool -j$(nproc)
