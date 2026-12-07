@@ -1,21 +1,16 @@
-name: Finalize v0.7.8 Source
+name: Reset Repository
 on: workflow_dispatch
 jobs:
-  deploy:
+  reset:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - run: |
-          cp -rf TriCord-0.6.1 /tmp/src
           find . -maxdepth 1 ! -name '.' ! -name '.git' ! -name '.github' -exec rm -rf {} +
-          cp -rf /tmp/src/. .
-          rm -rf .github
-          git checkout HEAD -- .github
-          sed -i 's/0\.7\.0/0.7.8/g; s/0\.6\.1/0.7.8/g' resources/AppInfo
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Deploy v0.7.8 source tree"
+          git commit -m "Reset repository files"
           git push
