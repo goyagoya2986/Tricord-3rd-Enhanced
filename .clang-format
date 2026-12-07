@@ -1,7 +1,0 @@
-BasedOnStyle: LLVM
-ColumnLimit: 120
-UseTab: ForIndentation
-IndentWidth: 4
-TabWidth: 4
-SortIncludes: false
-InsertBraces: true

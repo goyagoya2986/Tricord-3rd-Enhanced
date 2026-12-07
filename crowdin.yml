@@ -1,3 +1,0 @@
-files:
-  - source: /romfs/lang/en_US.json
-    translation: /romfs/lang/%locale_with_underscore%.json
