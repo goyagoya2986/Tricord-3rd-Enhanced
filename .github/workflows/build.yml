@@ -1,4 +1,4 @@
-name: Build TriCord Enhanced (3DSX & CIA)
+name: Build TriCord Enhanced (.cia and .3dsx)
 
 on:
   workflow_dispatch:
@@ -13,41 +13,100 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: devkitpro/devkitarm:latest
+    container: devkitpro/devkitarm:latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CIA tools (bannertool & makerom)
+      - name: Install build tools
         run: |
-          apt-get update && apt-get install -y curl unzip cmake build-essential
-          curl -sL https://github.com -o /tmp/bt.zip
-          unzip -q /tmp/bt.zip -d /tmp/bt
-          curl -sL https://github.com -o /tmp/btools.zip
-          unzip -q /tmp/btools.zip -d /tmp/btools
-          cp -rf /tmp/btools/buildtools-master/* /tmp/bt/bannertool-master/buildtools/
-          make -C /tmp/bt/bannertool-master -j$(nproc)
-          install -m 755 /tmp/bt/bannertool-master/output/linux-x86_64/bannertool /usr/local/bin/bannertool
-          curl -sL https://github.com -o /tmp/ctr.zip
-          unzip -q /tmp/ctr.zip -d /tmp/ctr
-          make -C /tmp/ctr/Project_CTR-master/makerom -j$(nproc) deps
-          make -C /tmp/ctr/Project_CTR-master/makerom -j$(nproc)
-          install -m 755 /tmp/ctr/Project_CTR-master/makerom/bin/makerom /usr/local/bin/makerom
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates unzip zip patch build-essential cmake pkg-config
 
-      - name: Build 3DSX and CIA
+      - name: Install makerom
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          make -j$(nproc)
-          if grep -q "^cia:" Makefile; then
-            make cia
+          set -e
+          need_source=1
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://github.com \
+
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 \
+            | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o makerom.zip "$url"
+            unzip -o makerom.zip -d makerom-bin
+            install -m 755 "$(find makerom-bin -type f -name makerom | head -n 1)" /usr/local/bin/makerom
+            if makerom -help > /dev/null 2>&1; then
+              need_source=0
+            else
+              echo "The prebuilt makerom does not run here, so it will be built from source."
+              rm -f /usr/local/bin/makerom
+            fi
+          fi
+          if [ "$need_source" = "1" ]; then
+            git config --global --unset-all http.https://github.com || true
+            git clone --depth 1 https://github.com
+            make -C Project_CTR/makerom deps
+            make -C Project_CTR/makerom -j"$(nproc)"
+            install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
+          fi
+          makerom -help | head -n 5
+
+      - name: Install bannertool
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://github.com \
+
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o bannertool.zip "$url"
+            unzip -o bannertool.zip -d bannertool-bin
+            install -m 755 "$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1)" /usr/local/bin/bannertool
+          else
+            echo "No prebuilt bannertool found, building it from source"
+            git config --global --unset-all http.https://github.com || true
+            git clone --depth 1 --recursive https://github.com
+            cmake -S 3ds-bannertool -B bannertool-build
+            cmake --build bannertool-build -j"$(nproc)"
+            install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
           fi
 
-      - name: Upload built 3DSX and CIA artifacts
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Read the version
+        id: ver
+        run: |
+          major=$(sed -n 's/^APP_VERSION_MAJOR = //p' resources/AppInfo)
+          minor=$(sed -n 's/^APP_VERSION_MINOR = //p' resources/AppInfo)
+          micro=$(sed -n 's/^APP_VERSION_MICRO = //p' resources/AppInfo)
+          echo "version=$major.$minor.$micro" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the results
         uses: actions/upload-artifact@v4
         with:
-          name: Tricord-3rd-Enhanced-3DS
+          name: TriCord-${{ steps.ver.outputs.version }}
           path: |
-            *.3dsx
-            *.cia
+            TriCord.cia
+            TriCord.3dsx
           if-no-files-found: error
+
+      - name: Publish a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}-enhanced
+          name: TriCord Enhanced ${{ steps.ver.outputs.version }}
+          files: |
+            TriCord.cia
+            TriCord.3dsx
