@@ -1,20 +1,23 @@
-name: Unzip Source
+name: Build v0.7.8 Source Tree
 on: workflow_dispatch
 jobs:
-  unzip:
+  setup:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
       - run: |
-          rm -rf Tricord-3rd-0.7.8/.github
-          cp -rf Tricord-3rd-0.7.8/. .
-          rm -rf Tricord-3rd-0.7.8
-          unzip -o Source.zip
-          rm -f Source.zip
+          rm -rf TriCord-0.7.0/.github
+          cp -rf TriCord-0.7.0/. .
+          rm -rf TriCord-0.7.0
+          for p in tricord-0.7.4.patch tricord-0.7.5.patch tricord-0.7.6.patch tricord-0.7.7.patch tricord-0.7.8.patch; do
+            echo "=== Applying $p ==="
+            patch -p1 -N --forward < "$p" || true
+          done
+          rm -f tricord-0.7.*.patch
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Extract source and patches to root"
+          git commit -m "Deploy v0.7.8 source tree"
           git push
