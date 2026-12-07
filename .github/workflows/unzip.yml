@@ -8,8 +8,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          unzip -o source.zip
-          rm source.zip
+          for f in *.zip; do
+            [ -e "$f" ] || { echo "ZIPファイルが見つかりません"; exit 1; }
+            unzip -o "$f"
+            rm "$f"
+          done
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
