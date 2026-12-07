@@ -10,19 +10,10 @@ jobs:
         with:
           fetch-depth: 0
       - run: |
-          # 1. 過去コミットから最新の tricord-0.7.8.patch を取り出す
           git checkout 0e3311d -- tricord-0.7.8.patch
-
-          # 2. パス2階層(-p2)を削って v0.7.8 パッチを適用
-          echo "=== Applying tricord-0.7.8.patch with -p2 ==="
-          patch -p2 < tricord-0.7.8.patch
-
-          # 3. パッチファイルを削除し、AppInfoのバージョンを確認
+          patch -p2 --batch --force < tricord-0.7.8.patch
           rm -f tricord-0.7.*.patch *.zip
-          echo "=== Current AppInfo ==="
           cat resources/AppInfo
-
-          # 4. コミット＆プッシュ
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
