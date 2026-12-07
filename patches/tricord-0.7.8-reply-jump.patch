@@ -1,0 +1,96 @@
+diff --git a/include/ui/message_screen.h b/include/ui/message_screen.h
+index 0000000..0000000 100644
+--- a/include/ui/message_screen.h
++++ b/include/ui/message_screen.h
+@@ -282,6 +282,7 @@
+ 	void syncScrollAfterRebuild(bool wasAtBottom, bool updateSelection = false);
++	void jumpToMessage(const std::string &messageId);
+ 
+ 	Discord::Message createOptimisticMessage(const std::string &content, int type = 0,
+ 	                                         const std::string &referencedAuthor = "");
+diff --git a/source/ui/message_screen.cpp b/source/ui/message_screen.cpp
+index 0000000..0000000 100644
+--- a/source/ui/message_screen.cpp
++++ b/source/ui/message_screen.cpp
+@@ -882,6 +882,14 @@
+ 				return;
+ 			}
+ 
++			if (action == "JumpToReply") {
++				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
++					jumpToMessage(messages[selectedIndex].referencedMessageId);
++				}
++				return;
++			}
++
+ 			if (action == "Forward") {
+ 				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+ 					ForwardRequest::begin(channelId, messages[selectedIndex].id);
+@@ -4130,6 +4138,49 @@
+ 	menuIndex = 0;
+ }
+ 
++// Select a reply's source in the current history. If it has scrolled out of the
++// loaded window, fetch it by ID and insert it in chronological order.
++void MessageScreen::jumpToMessage(const std::string &messageId) {
++	if (messageId.empty()) {
++		return;
++	}
++
++	auto selectLoaded = [this, &messageId]() {
++		for (size_t i = 0; i < messages.size(); ++i) {
++			if (messages[i].id == messageId) {
++				selectedIndex = (int)i;
++				ensureSelectionVisible();
++				return true;
++			}
++		}
++		return false;
++	};
++	if (selectLoaded()) {
++		return;
++	}
++
++	Discord::DiscordClient::getInstance().fetchMessage(
++	    channelId, messageId, [this, token = aliveToken, messageId](const std::optional<Discord::Message> &fetched) {
++		    if (!*token) {
++			    return;
++		    }
++		    std::lock_guard<std::recursive_mutex> lock(messageMutex);
++		    if (!fetched || fetched->id != messageId) {
++			    ScreenManager::getInstance().showToast(TR("message.reply_source_missing"));
++			    return;
++		    }
++		    auto existing = std::find_if(messages.begin(), messages.end(), [&](const Discord::Message &msg) {
++			    return msg.id == messageId;
++		    });
++		    if (existing == messages.end()) {
++			    auto position = std::find_if(messages.begin(), messages.end(), [&](const Discord::Message &msg) {
++				    return MessageUtils::isNewerSnowflake(msg.id, messageId);
++			    });
++			    position = messages.insert(position, *fetched);
++			    rebuildLayoutCache();
++			    selectedIndex = (int)std::distance(messages.begin(), position);
++		    } else {
++			    selectedIndex = (int)std::distance(messages.begin(), existing);
++		    }
++		    ensureSelectionVisible();
++		    Utils::requestRedraw();
++	    });
++}
++
+ std::string MessageScreen::getLatestRealMessageId() const {
+ 	for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+ 		if (it->id.substr(0, 8) != "pending_" && !it->isEphemeral()) {
+@@ -4070,6 +4121,9 @@
+ 	if (hasSpoiler) {
+ 		addOption("ToggleSpoiler",
+ 		          revealedSpoilers.count(msg.id) ? "message.menu.hide_spoiler" : "message.menu.reveal_spoiler");
+ 	}
++	if (!msg.referencedMessageId.empty() && msg.referencedMessageId.substr(0, 8) != "pending_") {
++		addOption("JumpToReply", "message.menu.jump_to_reply");
++	}
+ 
+ 	if (!msg.isEphemeral()) {
+ 		for (const auto &attach : msg.attachments) {
+*** End Patch
