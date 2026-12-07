@@ -1,0 +1,41 @@
+name: Build TriCord Enhanced (3DSX & CIA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - '.github/workflows/unzip.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install required 3DS libraries
+        run: |
+          dkp-pacman -Syu --noconfirm 3ds-opus 3ds-opusfile 3ds-libwebp 3ds-zlib 3ds-libpng 3ds-libjpeg-turbo 3ds-freetype 3ds-curl 3ds-mbedtls
+
+      - name: Build 3DSX and CIA
+        run: |
+          make -j$(nproc)
+          if [ -f Makefile ] && grep -q "^cia:" Makefile; then
+            make cia
+          fi
+
+      - name: Upload built 3DSX and CIA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tricord-3rd-Enhanced-3DS
+          path: |
+            *.3dsx
+            *.cia
+          if-no-files-found: error
