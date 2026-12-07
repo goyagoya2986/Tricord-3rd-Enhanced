@@ -1,0 +1,1950 @@
+diff -ruN /tmp/orig/TriCord-0.6.1/README.md TriCord-0.6.1/README.md
+--- a/TriCord-0.6.1/README.md	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/README.md	2026-11-30 08:46:36.791595617 +0000
+@@ -24,6 +24,8 @@
+ ## Features
+ - QR code and email/password authentication
+ - Text messaging with emoji, attachments, embeds, reactions, and replies
++- Image and video upload from the SD card (R in a channel)
++- Forward a message to another channel or DM (X menu)
+ - Multi-account support
+ - Server, channel, and forum thread navigation
+ - Customizable [themes](THEME_FORMAT.md) and internationalization (EN/JA)
+@@ -98,7 +100,7 @@
+ - D-Pad: Navigate | A: Select | B: Back
+ 
+ **Message View**
+-- D-Pad: Scroll | B: Back | X: Open Menu | Y: Text input
++- D-Pad: Scroll | B: Back | X: Open Menu | Y: Text input | R: Send image/video
+ 
+ **General**
+ - Start: Exit the app | Select: Open the hamburger menu | L+R: Toggle Debug Log | R+L: Toggle Stats Overlay
+diff -ruN /tmp/orig/TriCord-0.6.1/include/discord/discord_client.h TriCord-0.6.1/include/discord/discord_client.h
+--- a/TriCord-0.6.1/include/discord/discord_client.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/discord/discord_client.h	2026-11-30 08:46:36.782828574 +0000
+@@ -201,6 +201,14 @@
+ 	void sendMessageAsync(const std::string &channelId, const std::string &content, SuccessCallback cb);
+ 	void sendReply(const std::string &channelId, const std::string &content, const std::string &replyId,
+ 	               SendMessageCallback cb = nullptr, const std::string &nonce = "");
++	// Uploads the image or video at filePath as an attachment. `content` and `replyId` may be empty.
++	// The callback is called with success=false and code 0 if the file cannot be used,
++	// and with code 413 if Discord says the file is too large.
++	void sendFile(const std::string &channelId, const std::string &filePath, const std::string &content,
++	               const std::string &replyId, SendMessageCallback cb = nullptr, const std::string &nonce = "");
++	// Forwards a message to another channel, as Discord's own Forward does. The callback gets the HTTP status.
++	void forwardMessage(const std::string &fromChannelId, const std::string &messageId, const std::string &toChannelId,
++	                    std::function<void(bool success, int statusCode)> cb);
+ 	bool editMessage(const std::string &channelId, const std::string &messageId, const std::string &content);
+ 	void editMessageAsync(const std::string &channelId, const std::string &messageId, const std::string &content,
+ 	                      SuccessCallback cb);
+diff -ruN /tmp/orig/TriCord-0.6.1/include/network/http_client.h TriCord-0.6.1/include/network/http_client.h
+--- a/TriCord-0.6.1/include/network/http_client.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/network/http_client.h	2026-11-29 11:36:02.546383693 +0000
+@@ -22,11 +22,19 @@
+ 	std::string body;
+ 	std::map<std::string, std::string> headers;
+ 	long timeoutSeconds;
++	// When filePath is set, the request is sent as multipart/form-data: `body` becomes the
++	// "payload_json" part and the file is streamed from disk as "files[0]".
++	std::string filePath;
++	std::string fileName;
++	std::string fileMime;
+ };
+ 
+ const std::string &clientProperties();
+ void initHttpDefaults();
+-curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response);
++// For an upload request, *mime receives the form the caller must free with curl_mime_free()
++// once the transfer is removed from its multi handle.
++curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response,
++                            curl_mime **mime = nullptr);
+ 
+ class HttpClient {
+   public:
+diff -ruN /tmp/orig/TriCord-0.6.1/include/network/network_manager.h TriCord-0.6.1/include/network/network_manager.h
+--- a/TriCord-0.6.1/include/network/network_manager.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/network/network_manager.h	2026-11-29 11:36:02.547339557 +0000
+@@ -31,6 +31,11 @@
+ 	void enqueue(std::string url, std::string method, std::string body, RequestPriority priority,
+ 	             ResponseCallback callback, std::map<std::string, std::string> extraHeaders = {});
+ 
++	// Sends `payloadJson` and the file at `filePath` as one multipart/form-data POST.
++	void enqueueUpload(std::string url, std::string payloadJson, std::string filePath, std::string fileName,
++	                   std::string fileMime, RequestPriority priority, ResponseCallback callback,
++	                   std::map<std::string, std::string> extraHeaders = {});
++
+ 	HttpResponse perform(HttpRequest request);
+ 
+ 	void getQueueDepths(size_t &realtime, size_t &interactive, size_t &background);
+diff -ruN /tmp/orig/TriCord-0.6.1/include/ui/file_picker_screen.h TriCord-0.6.1/include/ui/file_picker_screen.h
+--- a/TriCord-0.6.1/include/ui/file_picker_screen.h	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/include/ui/file_picker_screen.h	2026-11-30 07:58:52.853627266 +0000
+@@ -0,0 +1,52 @@
++#ifndef FILE_PICKER_SCREEN_H
++#define FILE_PICKER_SCREEN_H
++
++#include "ui/screen_manager.h"
++#include <string>
++#include <vector>
++
++namespace UI {
++
++// Browses the SD card for an image to send. The chosen path is left in a slot that the
++// screen which opened the picker collects with takeSelection() when it is shown again.
++class FilePickerScreen : public Screen {
++  public:
++	FilePickerScreen() = default;
++	~FilePickerScreen() override = default;
++
++	// Returns true and moves the chosen path into `path` if an image was picked.
++	static bool takeSelection(std::string &path);
++
++	void onEnter() override;
++	void update() override;
++	void renderTop(C3D_RenderTarget *target) override;
++	void renderBottom(C3D_RenderTarget *target) override;
++
++  private:
++	struct Entry {
++		std::string name;
++		bool isDir;
++	};
++
++	static constexpr size_t MAX_ENTRIES = 1000;
++	static constexpr int VISIBLE_ROWS = 6;
++
++	static std::string selectedPath;
++
++	std::vector<Entry> entries;
++	std::string currentDir = "sdmc:/";
++	int selectedIndex = 0;
++	int firstVisible = 0;
++	int repeatTimer = 0;
++	bool truncated = false;
++
++	bool loadDirectory(const std::string &dir);
++	bool atRoot() const;
++	void goUp();
++	void moveSelection(int step);
++	void activate();
++};
++
++} // namespace UI
++
++#endif // FILE_PICKER_SCREEN_H
+diff -ruN /tmp/orig/TriCord-0.6.1/include/ui/forward_request.h TriCord-0.6.1/include/ui/forward_request.h
+--- a/TriCord-0.6.1/include/ui/forward_request.h	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/include/ui/forward_request.h	2026-11-30 08:46:36.782070807 +0000
+@@ -0,0 +1,29 @@
++#ifndef FORWARD_REQUEST_H
++#define FORWARD_REQUEST_H
++
++#include <string>
++
++namespace UI {
++
++// The message being forwarded while the person picks where it goes. The chat screen sets it and opens the
++// channel list, which sends the message to the channel that is chosen and clears it again.
++struct ForwardRequest {
++	static inline bool active = false;
++	static inline std::string channelId;
++	static inline std::string messageId;
++
++	static void begin(const std::string &channel, const std::string &message) {
++		channelId = channel;
++		messageId = message;
++		active = true;
++	}
++	static void clear() {
++		active = false;
++		channelId.clear();
++		messageId.clear();
++	}
++};
++
++} // namespace UI
++
++#endif // FORWARD_REQUEST_H
+diff -ruN /tmp/orig/TriCord-0.6.1/include/ui/message_screen.h TriCord-0.6.1/include/ui/message_screen.h
+--- a/TriCord-0.6.1/include/ui/message_screen.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/ui/message_screen.h	2026-11-29 11:36:56.535494384 +0000
+@@ -111,6 +111,10 @@
+ 	int selectedIndex;
+ 	std::recursive_mutex messageMutex;
+ 	bool isLoading;
++	// The path of an image chosen in the picker, sent once the messages have loaded.
++	std::string pendingImagePath;
++	// Set while R is held together with L, which is the debug log shortcut and not a picker press.
++	bool imagePickerKeyBlocked = false;
+ 	bool isFetchingHistory;
+ 	bool requestHistoryFetch;
+ 	bool scrollInitialized;
+@@ -241,6 +245,8 @@
+ 	float renderEmbed(const Discord::Embed &embed, float x, float y, float maxWidth,
+ 	                  const EmbedRenderCache *embedCache = nullptr);
+ 	void openKeyboard();
++	void openImagePicker();
++	void sendPickedImage(const std::string &path);
+ 	void showMessageOptions();
+ 
+ 	void scrollToBottom();
+diff -ruN /tmp/orig/TriCord-0.6.1/include/ui/screen_manager.h TriCord-0.6.1/include/ui/screen_manager.h
+--- a/TriCord-0.6.1/include/ui/screen_manager.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/ui/screen_manager.h	2026-11-30 08:46:36.780747557 +0000
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <optional>
+ #include <set>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -24,7 +25,8 @@
+ 	SETTINGS,
+ 	ABOUT,
+ 	DISCLAIMER,
+-	THEME_MANAGER
++	THEME_MANAGER,
++	FILE_PICKER
+ };
+ 
+ class Screen {
+@@ -182,6 +184,8 @@
+ 	void drawToast();
+ 
+ 	std::string toastMessage;
++	// showToast() is also called from network threads, while the main thread draws the toast.
++	std::mutex toastMutex;
+ 	int toastTimer = 0;
+ 
+ 	bool inputActive = false;
+diff -ruN /tmp/orig/TriCord-0.6.1/include/ui/server_list_screen.h TriCord-0.6.1/include/ui/server_list_screen.h
+--- a/TriCord-0.6.1/include/ui/server_list_screen.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/ui/server_list_screen.h	2026-11-30 08:46:36.788594705 +0000
+@@ -19,6 +19,7 @@
+ 	~ServerListScreen() override = default;
+ 
+ 	void update() override;
++	void onExit() override;
+ 	bool isAnimating() const override;
+ 	void renderTop(C3D_RenderTarget *target) override;
+ 	void renderBottom(C3D_RenderTarget *target) override;
+@@ -68,6 +69,7 @@
+ 	void ensureChannelVisible();
+ 
+ 	void drawVoiceStatus();
++	void forwardTo(const Discord::Channel &channel);
+ 
+ 	std::string voiceNamesResolvedFor;
+ 	// Threads only sync to user accounts once the guild is subscribed to, and a
+diff -ruN /tmp/orig/TriCord-0.6.1/include/utils/file_utils.h TriCord-0.6.1/include/utils/file_utils.h
+--- a/TriCord-0.6.1/include/utils/file_utils.h	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/include/utils/file_utils.h	2026-11-30 08:43:54.931659760 +0000
+@@ -10,5 +10,15 @@
+ bool writeFile(const std::string &path, const std::vector<unsigned char> &data);
+ bool writeFile(const std::string &path, const std::string &data);
+ 
++// MIME type of an image Discord accepts (png, jpg/jpeg, gif, webp), judged by extension.
++// Returns "" for anything else.
++std::string imageMimeType(const std::string &path);
++// MIME type of a video Discord can preview (mp4, mov, webm), judged by extension. "" for anything else.
++std::string videoMimeType(const std::string &path);
++// Image or video: the files that can be sent from the picker. "" for anything else.
++std::string uploadMimeType(const std::string &path);
++// The part of the path after the last '/'.
++std::string baseName(const std::string &path);
++
+ } // namespace File
+ } // namespace Utils
+diff -ruN /tmp/orig/TriCord-0.6.1/include/utils/ogg_opus.h TriCord-0.6.1/include/utils/ogg_opus.h
+--- a/TriCord-0.6.1/include/utils/ogg_opus.h	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/include/utils/ogg_opus.h	2026-11-30 12:13:23.971449622 +0000
+@@ -0,0 +1,63 @@
++#ifndef OGG_OPUS_H
++#define OGG_OPUS_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct OpusDecoder;
++
++namespace Utils {
++
++// Reads an Ogg Opus file (mono or stereo) a little at a time, as mono PCM at a rate Opus supports
++// (8000, 12000, 16000, 24000 or 48000). It decodes only what read() asks for, so a long file never has
++// to be decoded into memory all at once.
++class OggOpusReader {
++  public:
++	OggOpusReader() = default;
++	~OggOpusReader();
++	OggOpusReader(const OggOpusReader &) = delete;
++	OggOpusReader &operator=(const OggOpusReader &) = delete;
++
++	// `data` must stay alive and unchanged while the reader is used.
++	// Returns false if it is not an Ogg Opus file this reader supports.
++	bool open(const std::string &data, int sampleRate);
++
++	// Writes up to maxSamples samples to `out` and returns how many. Returns 0 at the end of the file.
++	size_t read(int16_t *out, size_t maxSamples);
++
++  private:
++	bool nextPacket();
++	bool readPageHeader();
++	bool decodePacket();
++
++	const uint8_t *bytes = nullptr;
++	size_t size = 0;
++	size_t pos = 0; // start of the next Ogg page
++
++	// The page being read: where its segment table is, and how far through it we are.
++	const uint8_t *segments = nullptr;
++	size_t segmentCount = 0;
++	size_t segmentIndex = 0;
++	size_t dataPos = 0;
++
++	std::vector<uint8_t> packet;
++	int packetIndex = 0;
++	bool finished = false;
++
++	OpusDecoder *decoder = nullptr;
++	int channels = 0;
++	int sampleRate = 0;
++	int skip = 0;
++	int maxFrameSamples = 0;
++	std::vector<int16_t> frame;
++
++	// Samples that were decoded but did not fit in the caller's buffer yet.
++	std::vector<int16_t> leftover;
++	size_t leftoverPos = 0;
++};
++
++} // namespace Utils
++
++#endif // OGG_OPUS_H
+diff -ruN /tmp/orig/TriCord-0.6.1/include/utils/voice_message_player.h TriCord-0.6.1/include/utils/voice_message_player.h
+--- a/TriCord-0.6.1/include/utils/voice_message_player.h	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/include/utils/voice_message_player.h	2026-11-30 12:14:09.229713846 +0000
+@@ -0,0 +1,59 @@
++#ifndef VOICE_MESSAGE_PLAYER_H
++#define VOICE_MESSAGE_PLAYER_H
++
++#include "utils/worker_thread.h"
++#include <3ds.h>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++
++namespace Utils {
++
++// Plays Discord voice messages: Ogg files holding Opus audio. The file is downloaded, then a background
++// thread decodes it half a second at a time into a small ring of buffers that the DSP plays in turn.
++// Memory use therefore stays tiny however long the message is, which matters on the Old 3DS.
++class VoiceMessagePlayer {
++  public:
++	static constexpr int SAMPLE_RATE = 16000;
++	static constexpr int CHUNK_SAMPLES = SAMPLE_RATE / 2;
++	static constexpr int RING_SIZE = 6;
++	// Messages Discord allows are far shorter than this; it only guards against a runaway file.
++	static constexpr int MAX_SECONDS = 20 * 60;
++
++	static VoiceMessagePlayer &getInstance();
++
++	// Starts downloading and playing the message at `url`. Replaces any message that is playing.
++	void play(const std::string &url);
++	void stop();
++	// True while a message is downloading, decoding or still audible.
++	bool isActive();
++	// Returns and clears the i18n key of the last failure, or "" if there was none.
++	std::string takeError();
++
++  private:
++	VoiceMessagePlayer() = default;
++	~VoiceMessagePlayer();
++	VoiceMessagePlayer(const VoiceMessagePlayer &) = delete;
++	VoiceMessagePlayer &operator=(const VoiceMessagePlayer &) = delete;
++
++	void decodeLoop(std::shared_ptr<std::string> data, unsigned myGeneration);
++	bool prepareRing();
++	void setError(const char *key);
++
++	std::mutex mutex;
++	bool downloading = false;
++	bool decoding = false;
++	// Bumped by every play() and stop(), so a thread or download from before can tell it was replaced.
++	unsigned generation = 0;
++
++	int16_t *ring = nullptr;
++	ndspWaveBuf waveBufs[RING_SIZE] = {};
++	bool channelReady = false;
++	WorkerThread decodeThread;
++	std::string errorKey;
++};
++
++} // namespace Utils
++
++#endif // VOICE_MESSAGE_PLAYER_H
+diff -ruN /tmp/orig/TriCord-0.6.1/resources/AppInfo TriCord-0.6.1/resources/AppInfo
+--- a/TriCord-0.6.1/resources/AppInfo	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/resources/AppInfo	2026-11-30 12:16:28.851106226 +0000
+@@ -4,5 +4,5 @@
+ APP_PRODUCT_CODE = CTR-N-TRCD
+ APP_UNIQUE_ID = 0xD5C0D
+ APP_VERSION_MAJOR = 0
+-APP_VERSION_MINOR = 6
+-APP_VERSION_MICRO = 1
++APP_VERSION_MINOR = 7
++APP_VERSION_MICRO = 4
+diff -ruN /tmp/orig/TriCord-0.6.1/romfs/lang/en_US.json TriCord-0.6.1/romfs/lang/en_US.json
+--- a/TriCord-0.6.1/romfs/lang/en_US.json	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/romfs/lang/en_US.json	2026-11-30 08:46:36.790898661 +0000
+@@ -148,7 +148,7 @@
+     "message.ephemeral": "Only you can see this",
+     "message.file": "[File: {0}]",
+     "message.forwarded": "Forwarded",
+-    "message.image_failed": "Failed to load image",
++    "message.image_failed": "Could not send the file.",
+     "message.interaction_failed": "This interaction failed",
+     "message.interaction_modal": "This app asked for a form, which TriCord cannot open",
+     "message.loading_history": "Loading previous messages...",
+@@ -165,6 +165,26 @@
+     "message.new_indicator": "New Messages ↓",
+     "message.new_indicator_count": "New Messages ({0}) ↓",
+     "message.no_messages": "No messages in this channel",
++    "message.uploading_image": "Uploading {0}...",
++    "message.image_failed": "Could not send the image.",
++    "picker.title": "Select an image or video",
++    "picker.location": "Folder",
++    "picker.empty": "No images or videos in this folder",
++    "picker.truncated": "Too many files, the list is cut off.",
++    "message.menu.play_voice": "Play voice message",
++    "message.menu.stop_voice": "Stop voice message",
++    "message.voice_loading": "Loading voice message...",
++    "message.voice_failed": "Could not load the voice message.",
++    "message.voice_unsupported": "This audio format is not supported.",
++    "message.file_too_large": "The file is too large to send.",
++    "message.menu.forward": "Forward",
++    "forward.choose": "Choose where to forward it",
++    "forward.done": "Message forwarded.",
++    "forward.failed": "Could not forward the message.",
++    "picker.hint": "Image/Video",
++    "picker.help.select": "Select",
++    "picker.help.up": "Up",
++    "picker.help.back": "Cancel",
+     "message.no_permission": "You do not have permission to send messages.",
+     "message.no_view_permission": "You do not have permission to view this channel.",
+     "message.premium_button": "Purchase",
+diff -ruN /tmp/orig/TriCord-0.6.1/romfs/lang/ja_JP.json TriCord-0.6.1/romfs/lang/ja_JP.json
+--- a/TriCord-0.6.1/romfs/lang/ja_JP.json	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/romfs/lang/ja_JP.json	2026-11-30 08:46:36.791362096 +0000
+@@ -148,7 +148,7 @@
+     "message.ephemeral": "Only you can see this",
+     "message.file": "[ファイル: {0}]",
+     "message.forwarded": "転送済み",
+-    "message.image_failed": "画像の読み込みに失敗しました",
++    "message.image_failed": "ファイルを送信できませんでした。",
+     "message.interaction_failed": "This interaction failed",
+     "message.interaction_modal": "This app asked for a form, which TriCord cannot open",
+     "message.loading_history": "過去のメッセージを読み込み中...",
+@@ -165,6 +165,26 @@
+     "message.new_indicator": "新着メッセージ ↓",
+     "message.new_indicator_count": "新着メッセージ ({0}) ↓",
+     "message.no_messages": "このチャンネルにはメッセージがありません",
++    "message.uploading_image": "{0} をアップロード中...",
++    "message.image_failed": "画像を送信できませんでした。",
++    "picker.title": "画像・動画を選択",
++    "picker.location": "フォルダ",
++    "picker.empty": "このフォルダに画像・動画はありません",
++    "picker.truncated": "ファイルが多すぎるため、一覧を省略しています。",
++    "message.menu.play_voice": "ボイスメッセージを再生",
++    "message.menu.stop_voice": "再生を停止",
++    "message.voice_loading": "ボイスメッセージを読み込み中...",
++    "message.voice_failed": "ボイスメッセージを読み込めませんでした。",
++    "message.voice_unsupported": "この音声形式には対応していません。",
++    "message.file_too_large": "ファイルが大きすぎて送信できません。",
++    "message.menu.forward": "転送",
++    "forward.choose": "転送先を選んでください",
++    "forward.done": "メッセージを転送しました。",
++    "forward.failed": "メッセージを転送できませんでした。",
++    "picker.hint": "画像・動画",
++    "picker.help.select": "選択",
++    "picker.help.up": "上へ",
++    "picker.help.back": "キャンセル",
+     "message.no_permission": "メッセージを送信する権限がありません。",
+     "message.no_view_permission": "このチャンネルを閲覧する権限がありません。",
+     "message.premium_button": "Purchase",
+diff -ruN /tmp/orig/TriCord-0.6.1/source/discord/discord_client.cpp TriCord-0.6.1/source/discord/discord_client.cpp
+--- a/TriCord-0.6.1/source/discord/discord_client.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/discord/discord_client.cpp	2026-11-30 08:46:36.784014276 +0000
+@@ -5,6 +5,7 @@
+ #include "log.h"
+ #include "network/http_client.h"
+ #include "network/network_manager.h"
++#include "utils/file_utils.h"
+ #include "utils/gif_decoder.h"
+ #include "utils/image_utils.h"
+ #include "utils/json_utils.h"
+@@ -3861,6 +3862,136 @@
+ 	     {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
+ }
+ 
++void DiscordClient::forwardMessage(const std::string &fromChannelId, const std::string &messageId,
++                                   const std::string &toChannelId,
++                                   std::function<void(bool success, int statusCode)> cb) {
++	if (token.empty() || fromChannelId.empty() || messageId.empty() || toChannelId.empty()) {
++		if (cb) {
++			cb(false, 0);
++		}
++		return;
++	}
++
++	const std::string url = "https://discord.com/api/v10/channels/" + toChannelId + "/messages";
++
++	// A forward is a message whose message_reference has type 1 and names the original message.
++	rapidjson::StringBuffer s;
++	rapidjson::Writer<rapidjson::StringBuffer> writer(s);
++	writer.StartObject();
++	writer.Key("message_reference");
++	writer.StartObject();
++	writer.Key("type");
++	writer.Int(1);
++	writer.Key("message_id");
++	writer.String(messageId.c_str());
++	writer.Key("channel_id");
++	writer.String(fromChannelId.c_str());
++	writer.EndObject();
++	writer.Key("nonce");
++	writer.String(std::to_string(osGetTime()).c_str());
++	writer.Key("tts");
++	writer.Bool(false);
++	writer.Key("flags");
++	writer.Int(0);
++	writer.EndObject();
++
++	Network::NetworkManager::getInstance().enqueue(
++	    url, "POST", s.GetString(), Network::RequestPriority::REALTIME,
++	    [cb](const Network::HttpResponse &resp) {
++		    const bool ok = resp.success && resp.statusCode < 400;
++		    if (!ok) {
++			    Logger::log("Failed to forward message: %d (%s)", (int)resp.statusCode, resp.error.c_str());
++		    }
++		    if (cb) {
++			    cb(ok, (int)resp.statusCode);
++		    }
++	    },
++	    {{"Authorization", token},
++	     {"Content-Type", "application/json"},
++	     {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
++}
++
++void DiscordClient::sendFile(const std::string &channelId, const std::string &filePath, const std::string &content,
++                              const std::string &replyId, SendMessageCallback cb, const std::string &nonce) {
++	auto fail = [&cb](int code) {
++		if (cb) {
++			cb(Message(), false, code);
++		}
++	};
++
++	const std::string mime = Utils::File::uploadMimeType(filePath);
++	if (token.empty() || channelId.empty() || mime.empty()) {
++		fail(0);
++		return;
++	}
++
++	// Check now that the file opens, so a bad path fails here and not after the request is queued.
++	FILE *probe = fopen(filePath.c_str(), "rb");
++	if (!probe) {
++		Logger::log("Cannot open %s for upload", filePath.c_str());
++		fail(0);
++		return;
++	}
++	fclose(probe);
++
++	// The name goes into a quoted multipart header, so keep quotes and control characters out of it.
++	std::string fileName = Utils::File::baseName(filePath);
++	for (char &c : fileName) {
++		if (c == '"' || c == '\\' || (unsigned char)c < 0x20) {
++			c = '_';
++		}
++	}
++
++	const std::string url = "https://discord.com/api/v10/channels/" + channelId + "/messages";
++
++	rapidjson::StringBuffer s;
++	rapidjson::Writer<rapidjson::StringBuffer> writer(s);
++	writer.StartObject();
++	if (!content.empty()) {
++		writer.Key("content");
++		writer.String(content.c_str());
++	}
++	writer.Key("nonce");
++	writer.String(!nonce.empty() ? nonce.c_str() : std::to_string(osGetTime()).c_str());
++	if (!replyId.empty()) {
++		writer.Key("message_reference");
++		writer.StartObject();
++		writer.Key("message_id");
++		writer.String(replyId.c_str());
++		writer.EndObject();
++	}
++	writer.Key("tts");
++	writer.Bool(false);
++	writer.Key("flags");
++	writer.Int(0);
++	writer.Key("attachments");
++	writer.StartArray();
++	writer.StartObject();
++	writer.Key("id");
++	writer.Int(0);
++	writer.Key("filename");
++	writer.String(fileName.c_str());
++	writer.EndObject();
++	writer.EndArray();
++	writer.EndObject();
++
++	Network::NetworkManager::getInstance().enqueueUpload(
++	    url, s.GetString(), filePath, fileName, mime, Network::RequestPriority::REALTIME,
++	    [this, cb](const Network::HttpResponse &resp) {
++		    if (!resp.success || resp.statusCode >= 400) {
++			    Logger::log("Failed to upload file: %d (%s)", (int)resp.statusCode, resp.error.c_str());
++			    if (cb) {
++				    cb(Message(), false, (int)resp.statusCode);
++			    }
++			    return;
++		    }
++		    if (cb) {
++			    cb(parseSingleMessage(resp.body), true, (int)resp.statusCode);
++		    }
++	    },
++	    {{"Authorization", token}, {"X-Context-Properties", "eyJsb2NhdGlvbiI6ImNoYXRfaW5wdXQifQ=="}});
++}
++
+ void DiscordClient::sendMessageAsync(const std::string &channelId, const std::string &content, SuccessCallback cb) {
+ 	if (token.empty() || channelId.empty() || content.empty()) {
+ 		if (cb) {
+diff -ruN /tmp/orig/TriCord-0.6.1/source/network/http_client.cpp TriCord-0.6.1/source/network/http_client.cpp
+--- a/TriCord-0.6.1/source/network/http_client.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/network/http_client.cpp	2026-11-30 08:43:54.937028219 +0000
+@@ -130,13 +130,22 @@
+ 
+ curl_slist *buildHeaderList(const HttpRequest &request) {
+ 	const bool discord = isDiscordUrl(request.url);
++	const bool upload = !request.filePath.empty();
+ 	curl_slist *list = nullptr;
+ 
+ 	for (const DefaultHeader &header : defaultHeaders) {
++		// curl writes the multipart Content-Type itself, because it carries the boundary.
++		if (upload && header.name == "Content-Type") {
++			continue;
++		}
+ 		if ((discord || !header.discordOnly) && request.headers.find(header.name) == request.headers.end()) {
+ 			list = curl_slist_append(list, header.line.c_str());
+ 		}
+ 	}
++	if (upload) {
++		// Without this curl waits for a 100-continue before sending a large body.
++		list = curl_slist_append(list, "Expect:");
++	}
+ 	for (const auto &pair : request.headers) {
+ 		list = curl_slist_append(list, (pair.first + ": " + pair.second).c_str());
+ 	}
+@@ -193,6 +202,31 @@
+ 	return len;
+ }
+ 
++curl_mime *buildUploadMime(CURL *easy, const HttpRequest &request) {
++	curl_mime *mime = curl_mime_init(easy);
++	if (!mime) {
++		return nullptr;
++	}
++
++	if (!request.body.empty()) {
++		curl_mimepart *json = curl_mime_addpart(mime);
++		curl_mime_name(json, "payload_json");
++		curl_mime_type(json, "application/json");
++		curl_mime_data(json, request.body.c_str(), request.body.size());
++	}
++
++	curl_mimepart *file = curl_mime_addpart(mime);
++	curl_mime_name(file, "files[0]");
++	curl_mime_filename(file, request.fileName.c_str());
++	curl_mime_type(file, request.fileMime.c_str());
++	// The file is read from disk while sending, so it never has to fit in memory.
++	if (curl_mime_filedata(file, request.filePath.c_str()) != CURLE_OK) {
++		curl_mime_free(mime);
++		return nullptr;
++	}
++	return mime;
++}
++
+ CURLcode useSharedCaChain(CURL *, void *sslConfig, void *) {
+ 	mbedtls_ssl_conf_ca_chain(static_cast<mbedtls_ssl_config *>(sslConfig), sharedCaChain(), nullptr);
+ 	return CURLE_OK;
+@@ -222,12 +256,20 @@
+ 	                 Utils::Base64::encode((const unsigned char *)properties.data(), properties.size()), true);
+ }
+ 
+-curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response) {
++curl_slist *prepareTransfer(CURL *easy, const HttpRequest &request, HttpResponse &response, curl_mime **mimeOut) {
+ 	curl_easy_reset(easy);
+ 
+ 	curl_easy_setopt(easy, CURLOPT_URL, request.url.c_str());
+ 	curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+-	curl_easy_setopt(easy, CURLOPT_TIMEOUT, request.timeoutSeconds);
++	if (request.filePath.empty()) {
++		curl_easy_setopt(easy, CURLOPT_TIMEOUT, request.timeoutSeconds);
++	} else {
++		// A video can take many minutes over the 3DS's Wi-Fi, so an upload gets no total limit.
++		// It is abandoned only when it moves under 1 KB/s for a minute.
++		curl_easy_setopt(easy, CURLOPT_TIMEOUT, 0L);
++		curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
++		curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 60L);
++	}
+ 	curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+ 	curl_easy_setopt(easy, CURLOPT_MAXREDIRS, MAX_REDIRECTS);
+ 	curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
+@@ -246,14 +288,30 @@
+ 	curl_easy_setopt(easy, CURLOPT_SSL_CTX_FUNCTION, useSharedCaChain);
+ 
+ 	const std::string &method = request.method;
+-	if (method == "POST") {
+-		curl_easy_setopt(easy, CURLOPT_POST, 1L);
+-	} else if (method != "GET") {
+-		curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method.c_str());
+-	}
+-	if (method == "POST" || method == "PATCH" || (method != "GET" && !request.body.empty())) {
+-		curl_easy_setopt(easy, CURLOPT_POSTFIELDS, request.body.c_str());
+-		curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)request.body.length());
++	if (!request.filePath.empty()) {
++		curl_mime *mime = buildUploadMime(easy, request);
++		if (mime) {
++			curl_easy_setopt(easy, CURLOPT_MIMEPOST, mime);
++			if (mimeOut) {
++				*mimeOut = mime;
++			} else {
++				curl_mime_free(mime);
++			}
++		} else {
++			// The file could not be opened. An empty URL makes this transfer fail at once,
++			// and the caller reports it like any other failed request.
++			curl_easy_setopt(easy, CURLOPT_URL, "");
++		}
++	} else {
++		if (method == "POST") {
++			curl_easy_setopt(easy, CURLOPT_POST, 1L);
++		} else if (method != "GET") {
++			curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, method.c_str());
++		}
++		if (method == "POST" || method == "PATCH" || (method != "GET" && !request.body.empty())) {
++			curl_easy_setopt(easy, CURLOPT_POSTFIELDS, request.body.c_str());
++			curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE, (long)request.body.length());
++		}
+ 	}
+ 
+ 	curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, receiveBody);
+diff -ruN /tmp/orig/TriCord-0.6.1/source/network/network_manager.cpp TriCord-0.6.1/source/network/network_manager.cpp
+--- a/TriCord-0.6.1/source/network/network_manager.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/network/network_manager.cpp	2026-11-30 08:43:54.937208437 +0000
+@@ -16,6 +16,8 @@
+ constexpr int64_t MIN_TICK_NS = 1000000LL;
+ constexpr int64_t MAX_TICK_NS = 10000000LL;
+ constexpr long EXTRA_CACHED_CONNECTIONS = 2;
++// Uploads have no time limit of their own: the transfer stops only when it stalls (see prepareTransfer).
++constexpr long UPLOAD_TIMEOUT_SECONDS = 0;
+ } // namespace
+ 
+ struct NetworkManager::SyncWait {
+@@ -31,6 +33,7 @@
+ 	HttpResponse response;
+ 	CURL *easy = nullptr;
+ 	curl_slist *headers = nullptr;
++	curl_mime *mime = nullptr;
+ };
+ 
+ NetworkManager::NetworkManager() = default;
+@@ -103,6 +106,19 @@
+ 	submit(std::move(transfer));
+ }
+ 
++void NetworkManager::enqueueUpload(std::string url, std::string payloadJson, std::string filePath,
++                                   std::string fileName, std::string fileMime, RequestPriority priority,
++                                   ResponseCallback callback, std::map<std::string, std::string> extraHeaders) {
++	auto transfer = std::make_unique<Transfer>();
++	transfer->request = {std::move(url),         "POST",
++	                     std::move(payloadJson), std::move(extraHeaders),
++	                     UPLOAD_TIMEOUT_SECONDS, std::move(filePath),
++	                     std::move(fileName),    std::move(fileMime)};
++	transfer->priority = (int)priority;
++	transfer->callback = std::move(callback);
++	submit(std::move(transfer));
++}
++
+ HttpResponse NetworkManager::perform(HttpRequest request) {
+ 	SyncWait wait;
+ 	LightEvent_Init(&wait.done, RESET_ONESHOT);
+@@ -180,7 +196,7 @@
+ 		}
+ 
+ 		transfer->easy = easy;
+-		transfer->headers = prepareTransfer(easy, transfer->request, transfer->response);
++		transfer->headers = prepareTransfer(easy, transfer->request, transfer->response, &transfer->mime);
+ 		curl_multi_add_handle(multi, easy);
+ 		active.push_back(std::move(transfer));
+ 	}
+@@ -198,6 +214,10 @@
+ 	if (transfer->easy) {
+ 		curl_multi_remove_handle(multi, transfer->easy);
+ 		curl_slist_free_all(transfer->headers);
++		if (transfer->mime) {
++			curl_mime_free(transfer->mime);
++			transfer->mime = nullptr;
++		}
+ 		idleHandles.push_back(transfer->easy);
+ 		transfer->easy = nullptr;
+ 	}
+@@ -245,6 +265,10 @@
+ 	for (std::unique_ptr<Transfer> &transfer : active) {
+ 		curl_multi_remove_handle(multi, transfer->easy);
+ 		curl_slist_free_all(transfer->headers);
++		if (transfer->mime) {
++			curl_mime_free(transfer->mime);
++			transfer->mime = nullptr;
++		}
+ 		curl_easy_cleanup(transfer->easy);
+ 		if (transfer->waiter) {
+ 			transfer->waiter->response.error = "Network is shutting down";
+diff -ruN /tmp/orig/TriCord-0.6.1/source/ui/file_picker_screen.cpp TriCord-0.6.1/source/ui/file_picker_screen.cpp
+--- a/TriCord-0.6.1/source/ui/file_picker_screen.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/source/ui/file_picker_screen.cpp	2026-11-30 08:43:54.936755128 +0000
+@@ -0,0 +1,242 @@
++#include "ui/file_picker_screen.h"
++#include "core/config.h"
++#include "core/i18n.h"
++#include "utils/file_utils.h"
++#include <algorithm>
++#include <citro2d.h>
++#include <dirent.h>
++#include <sys/stat.h>
++
++namespace UI {
++
++namespace {
++
++constexpr const char *ROOT_DIR = "sdmc:/";
++
++constexpr int REPEAT_FIRST_FRAMES = 20;
++constexpr int REPEAT_NEXT_FRAMES = 4;
++
++bool isDirectory(const std::string &dir, const struct dirent *item) {
++	if (item->d_type == DT_DIR) {
++		return true;
++	}
++	if (item->d_type != DT_UNKNOWN) {
++		return false;
++	}
++	struct stat info;
++	return stat((dir + item->d_name).c_str(), &info) == 0 && S_ISDIR(info.st_mode);
++}
++
++std::string lowered(std::string text) {
++	for (char &c : text) {
++		c = (char)tolower((unsigned char)c);
++	}
++	return text;
++}
++
++} // namespace
++
++std::string FilePickerScreen::selectedPath;
++
++bool FilePickerScreen::takeSelection(std::string &path) {
++	if (selectedPath.empty()) {
++		return false;
++	}
++	path = std::move(selectedPath);
++	selectedPath.clear();
++	return true;
++}
++
++void FilePickerScreen::onEnter() {
++	selectedPath.clear();
++	// Always begin at the top of the SD card, so every folder is reachable from the first screen.
++	loadDirectory(ROOT_DIR);
++}
++
++bool FilePickerScreen::loadDirectory(const std::string &dir) {
++	DIR *handle = opendir(dir.c_str());
++	if (!handle) {
++		return false;
++	}
++
++	std::vector<Entry> found;
++	truncated = false;
++	while (const struct dirent *item = readdir(handle)) {
++		const std::string name = item->d_name;
++		if (name.empty() || name[0] == '.') {
++			continue;
++		}
++		const bool directory = isDirectory(dir, item);
++		if (!directory && Utils::File::uploadMimeType(name).empty()) {
++			continue;
++		}
++		if (found.size() >= MAX_ENTRIES) {
++			truncated = true;
++			break;
++		}
++		found.push_back({name, directory});
++	}
++	closedir(handle);
++
++	std::sort(found.begin(), found.end(), [](const Entry &a, const Entry &b) {
++		if (a.isDir != b.isDir) {
++			return a.isDir;
++		}
++		return lowered(a.name) < lowered(b.name);
++	});
++
++	entries = std::move(found);
++	currentDir = dir;
++	if (currentDir.back() != '/') {
++		currentDir += '/';
++	}
++	selectedIndex = 0;
++	firstVisible = 0;
++	return true;
++}
++
++bool FilePickerScreen::atRoot() const { return currentDir == ROOT_DIR; }
++
++void FilePickerScreen::goUp() {
++	if (atRoot()) {
++		return;
++	}
++	std::string parent = currentDir;
++	parent.pop_back();
++	const size_t slash = parent.find_last_of('/');
++	parent = (slash == std::string::npos) ? ROOT_DIR : parent.substr(0, slash + 1);
++	if (parent.size() < std::string(ROOT_DIR).size()) {
++		parent = ROOT_DIR;
++	}
++	loadDirectory(parent);
++}
++
++void FilePickerScreen::moveSelection(int step) {
++	const int total = (int)entries.size();
++	if (total == 0) {
++		return;
++	}
++	selectedIndex = (selectedIndex + step + total) % total;
++	if (selectedIndex < firstVisible) {
++		firstVisible = selectedIndex;
++	} else if (selectedIndex >= firstVisible + VISIBLE_ROWS) {
++		firstVisible = selectedIndex - VISIBLE_ROWS + 1;
++	}
++}
++
++void FilePickerScreen::activate() {
++	if (selectedIndex < 0 || selectedIndex >= (int)entries.size()) {
++		return;
++	}
++	const Entry &entry = entries[selectedIndex];
++	if (entry.isDir) {
++		loadDirectory(currentDir + entry.name + "/");
++		return;
++	}
++	selectedPath = currentDir + entry.name;
++	ScreenManager::getInstance().returnToPreviousScreen();
++}
++
++void FilePickerScreen::update() {
++	const u32 kDown = hidKeysDown();
++	const u32 kHeld = hidKeysHeld();
++
++	// B goes up a folder, and closes the picker when there is no folder above.
++	if (kDown & KEY_B) {
++		if (atRoot()) {
++			ScreenManager::getInstance().returnToPreviousScreen();
++		} else {
++			goUp();
++		}
++		return;
++	}
++	// X closes the picker without choosing anything.
++	if (kDown & KEY_X) {
++		ScreenManager::getInstance().returnToPreviousScreen();
++		return;
++	}
++	if (kDown & KEY_A) {
++		activate();
++		return;
++	}
++
++	int step = 0;
++	if (kDown & (KEY_UP | KEY_DOWN)) {
++		repeatTimer = REPEAT_FIRST_FRAMES;
++		step = (kDown & KEY_DOWN) ? 1 : -1;
++	} else if (kHeld & (KEY_UP | KEY_DOWN)) {
++		if (--repeatTimer <= 0) {
++			repeatTimer = REPEAT_NEXT_FRAMES;
++			step = (kHeld & KEY_DOWN) ? 1 : -1;
++		}
++	}
++	if (step != 0) {
++		moveSelection(step);
++	}
++}
++
++void FilePickerScreen::renderTop(C3D_RenderTarget *target) {
++	const auto &theme = Config::getInstance().getTheme();
++	C2D_TargetClear(target, theme.bg);
++	C2D_SceneBegin(target);
++
++	const float width = 400.0f;
++	const float headerH = 26.0f;
++
++	C2D_DrawRectSolid(0, 0, 0.9f, width, headerH, ScreenManager::colorHeaderGlass());
++	C2D_DrawRectSolid(0, headerH - 1.0f, 0.91f, width, 1.0f, ScreenManager::colorHeaderBorder());
++	drawCenteredText(4.0f, 0.95f, 0.52f, 0.52f, theme.text, TR("picker.title"), width);
++
++	if (entries.empty()) {
++		drawCenteredText(110.0f, 0.6f, 0.45f, 0.45f, theme.text_muted, TR("picker.empty"), width);
++		return;
++	}
++
++	const float x = 10.0f;
++	const float rowH = 30.0f;
++	float y = headerH + 6.0f;
++	const int last = std::min((int)entries.size(), firstVisible + VISIBLE_ROWS);
++
++	for (int i = firstVisible; i < last; i++) {
++		const bool selected = (i == selectedIndex);
++		drawRoundedRect(x, y, 0.5f, width - 20.0f, rowH, 8.0f, selected ? theme.bg_light : theme.bg_dark);
++		if (selected) {
++			drawRoundedRect(x, y + 4.0f, 0.55f, 4.0f, rowH - 8.0f, 2.0f, theme.selection);
++		}
++
++		// Folders are marked with a trailing slash, as the glyph set has no folder icon.
++		std::string label = entries[i].name + (entries[i].isDir ? "/" : "");
++		drawText(x + 15.0f, y + 7.0f, 0.6f, 0.45f, 0.45f, selected ? theme.text : theme.text_muted, label);
++		y += rowH + 4.0f;
++	}
++}
++
++void FilePickerScreen::renderBottom(C3D_RenderTarget *target) {
++	const auto &theme = Config::getInstance().getTheme();
++	C2D_TargetClear(target, theme.bg_dark);
++	C2D_SceneBegin(target);
++
++	const float width = 320.0f;
++
++	// Start to the right of the launcher button that ScreenManager draws in the top left corner.
++	drawText(44.0f, 10.0f, 0.6f, 0.45f, 0.45f, theme.text_muted, TR("picker.location"));
++	C2D_DrawRectSolid(10, 28, 0.5f, width - 20, 1, theme.separator);
++
++	// The path can be long, so show its tail.
++	std::string shown = currentDir;
++	const size_t maxChars = 44;
++	if (shown.size() > maxChars) {
++		shown = "..." + shown.substr(shown.size() - (maxChars - 3));
++	}
++	drawText(10.0f, 36.0f, 0.6f, 0.45f, 0.45f, theme.text, shown);
++
++	if (truncated) {
++		drawText(10.0f, 56.0f, 0.6f, 0.4f, 0.4f, theme.error, TR("picker.truncated"));
++	}
++
++	std::string help = "\uE000: " + TR("picker.help.select") + "  \uE001: " + TR("picker.help.up") +
++	                   "  \uE002: " + TR("picker.help.back");
++	drawText(10.0f, 240.0f - 25.0f, 0.5f, 0.4f, 0.4f, theme.text_muted, help);
++}
++
++} // namespace UI
+diff -ruN /tmp/orig/TriCord-0.6.1/source/ui/message_screen.cpp TriCord-0.6.1/source/ui/message_screen.cpp
+--- a/TriCord-0.6.1/source/ui/message_screen.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/ui/message_screen.cpp	2026-11-30 12:13:51.928719450 +0000
+@@ -6,12 +6,16 @@
+ #include "discord/voice_client.h"
+ #include "log.h"
+ #include "ui/emoji_manager.h"
++#include "ui/file_picker_screen.h"
++#include "ui/forward_request.h"
+ #include "ui/image_manager.h"
+ #include "ui/voice_controls.h"
+ #include "ui/voice_popup.h"
+ #include "ui/markdown_renderer.h"
+ #include "ui/screen_manager.h"
++#include "utils/file_utils.h"
+ #include "utils/message_utils.h"
++#include "utils/voice_message_player.h"
+ #include "utils/redraw.h"
+ #include "utils/utf8_utils.h"
+ #include <3ds.h>
+@@ -99,6 +103,18 @@
+ 
+ bool pollEnded(const Discord::Poll &poll);
+ 
++// The URL of the first audio attachment, which is how Discord sends a voice message ("" if there is none).
++std::string voiceAttachmentUrl(const Discord::Message &msg) {
++	for (const auto &attach : msg.attachments) {
++		const bool audioType = attach.content_type.rfind("audio/", 0) == 0;
++		const bool oggName = attach.filename.size() >= 4 && attach.filename.compare(attach.filename.size() - 4, 4, ".ogg") == 0;
++		if (audioType || oggName) {
++			return attach.url;
++		}
++	}
++	return "";
++}
++
+ static std::unordered_map<std::string, std::string> channelDrafts;
+ 
+ constexpr float BLOCK_GAP = 4.0f;
+@@ -357,6 +373,13 @@
+ }
+ 
+ void MessageScreen::onEnter() {
++	Utils::VoiceMessagePlayer::getInstance().stop();
++	{
++		std::string pickedPath;
++		if (FilePickerScreen::takeSelection(pickedPath)) {
++			pendingImagePath = pickedPath;
++		}
++	}
+ 	isLoading = true;
+ 	newMessageCount = 0;
+ 
+@@ -587,6 +610,25 @@
+ 	u32 kHeld = hidKeysHeld();
+ 	u32 kUp = hidKeysUp();
+ 
++	if (kDown & KEY_R) {
++		imagePickerKeyBlocked = (kHeld & KEY_L) != 0;
++	} else if ((kHeld & KEY_R) && (kDown & KEY_L)) {
++		imagePickerKeyBlocked = true;
++	}
++
++	{
++		const std::string voiceError = Utils::VoiceMessagePlayer::getInstance().takeError();
++		if (!voiceError.empty()) {
++			ScreenManager::getInstance().showToast(TR(voiceError));
++		}
++	}
++
++	if (!pendingImagePath.empty() && !isLoading) {
++		std::string path = std::move(pendingImagePath);
++		pendingImagePath.clear();
++		sendPickedImage(path);
++	}
++
+ 	if (VoicePopup::getInstance().isOpen()) {
+ 		if (VoicePopup::getInstance().handleKeys(kDown)) {
+ 			return;
+@@ -621,7 +663,8 @@
+ 			bool handled = false;
+ 			if (!isMenuOpen && !isLoading) {
+ 				float reactBtnX = isScrollBtnVisible ? (btnX - btnW - 8.0f) : btnX;
+-				float callBtnX = reactBtnX - btnW - 8.0f;
++				float callBtnX = reactBtnX;
++				float callBtnY = btnY - btnH - 8.0f;
+ 
+ 				auto isTouched = [&](float x, float y, float w, float h) {
+ 					return touch.px >= x && touch.px <= x + w && touch.py >= y && touch.py <= y + h;
+@@ -635,7 +678,7 @@
+ 						bottomMode = BottomScreenMode::EMOJI_PICKER;
+ 					}
+ 					handled = true;
+-				} else if (isCallableChannel() && !isCallActive() && isTouched(callBtnX, btnY, btnW, btnH)) {
++				} else if (isCallableChannel() && !isCallActive() && isTouched(callBtnX, callBtnY, btnW, btnH)) {
+ 					startCall();
+ 					handled = true;
+ 				}
+@@ -770,6 +813,28 @@
+ 			std::string action = menuActions[menuIndex];
+ 			isMenuOpen = false;
+ 
++			if (action == "Forward") {
++				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
++					ForwardRequest::begin(channelId, messages[selectedIndex].id);
++					ScreenManager::getInstance().pushScreen(ScreenType::GUILD_LIST);
++				}
++				return;
++			}
++
++			if (action == "PlayVoice") {
++				auto &player = Utils::VoiceMessagePlayer::getInstance();
++				if (player.isActive()) {
++					player.stop();
++				} else if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
++					const std::string url = voiceAttachmentUrl(messages[selectedIndex]);
++					if (!url.empty()) {
++						player.play(url);
++						ScreenManager::getInstance().showToast(TR("message.voice_loading"));
++					}
++				}
++				return;
++			}
++
+ 			if (action == "ToggleSpoiler") {
+ 				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+ 					const std::string &id = messages[selectedIndex].id;
+@@ -1073,6 +1138,13 @@
+ 			updateLock.lock();
+ 		}
+ 
++		// R opens the image picker. It acts on release so that L+R, the debug log shortcut, does not trigger it.
++		if ((kUp & KEY_R) && !imagePickerKeyBlocked && !isForumView) {
++			updateLock.unlock();
++			openImagePicker();
++			updateLock.lock();
++		}
++
+ 		if ((kDown & KEY_X) && !(kHeld & KEY_SELECT) && !this->messages.empty()) {
+ 			if (selectedIndex >= 0 && selectedIndex < (int)this->messages.size()) {
+ 				showMessageOptions();
+@@ -3245,23 +3317,64 @@
+ 	               (componentMode ? 16 : 0) | (modalOpen ? 32 : 0) | (picker.open ? 64 : 0);
+ 	if (hintsKey != cachedHintsKey) {
+ 		cachedHintsKey = hintsKey;
+-		std::string hints = "\uE079\uE07A: " + TR("common.navigate") + "  ";
++		std::vector<std::string> parts;
++		parts.push_back("\uE079\uE07A: " + TR("common.navigate"));
+ 		if (isMenuOpen || componentMode || modalOpen || picker.open) {
+-			hints += "\uE000: " + TR("common.select") + "  \uE001: " + TR("common.close");
++			parts.push_back("\uE000: " + TR("common.select"));
++			parts.push_back("\uE001: " + TR("common.close"));
+ 		} else if (pollMode) {
+-			hints += "\uE000: " + TR("poll.vote") + "  \uE001: " + TR("common.close");
++			parts.push_back("\uE000: " + TR("poll.vote"));
++			parts.push_back("\uE001: " + TR("common.close"));
+ 		} else if (isForumView) {
+-			hints += "\uE000: " + TR("common.open") + "  \uE001: " + TR("common.back");
++			parts.push_back("\uE000: " + TR("common.open"));
++			parts.push_back("\uE001: " + TR("common.back"));
+ 		} else {
+ 			if (canSend) {
+-				hints += "\uE003: " + TR("common.type") + "  ";
++				parts.push_back("\uE003: " + TR("common.type"));
++				parts.push_back("\uE005: " + TR("picker.hint"));
++			}
++			parts.push_back("\uE002: " + TR("common.menu"));
++			parts.push_back("\uE001: " + TR("common.back"));
++		}
++
++		// The buttons on the right take the last 50 pixels, so start a new line before the text reaches them.
++		const float maxWidth = 320.0f - 10.0f - 50.0f;
++		std::string hints;
++		std::string line;
++		for (const std::string &part : parts) {
++			const std::string candidate = line.empty() ? part : line + "  " + part;
++			if (!line.empty() && measureText(candidate, 0.4f, 0.4f) > maxWidth) {
++				hints += line + "\n";
++				line = part;
++			} else {
++				line = candidate;
+ 			}
+-			hints += "\uE002: " + TR("common.menu") + "  \uE001: " + TR("common.back");
+ 		}
+-		cachedHints = hints;
++		cachedHints = hints + line;
+ 	}
+ 
+-	drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 25.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(), cachedHints);
++	// Draw the hint lines from the bottom up, and keep the typing notice above them.
++	int hintLineCount = 1;
++	for (char c : cachedHints) {
++		if (c == '\n') {
++			hintLineCount++;
++		}
++	}
++	{
++		const float lineHeight = 12.0f;
++		float lineY = BOTTOM_SCREEN_HEIGHT - 25.0f - (hintLineCount - 1) * lineHeight;
++		size_t start = 0;
++		while (start <= cachedHints.size()) {
++			size_t end = cachedHints.find('\n', start);
++			if (end == std::string::npos) {
++				end = cachedHints.size();
++			}
++			drawText(10.0f, lineY, 0.5f, 0.4f, 0.4f, ScreenManager::colorTextMuted(),
++			         cachedHints.substr(start, end - start));
++			lineY += lineHeight;
++			start = end + 1;
++		}
++	}
+ 
+ 	auto typingUsers = Discord::DiscordClient::getInstance().getTypingUsers(channelId);
+ 	if (!typingUsers.empty()) {
+@@ -3280,7 +3393,8 @@
+ 			typingText = TR("common.several_users_typing");
+ 		}
+ 
+-		drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 37.0f, 0.5f, 0.4f, 0.4f, ScreenManager::colorSelection(), typingText);
++		drawText(10.0f, BOTTOM_SCREEN_HEIGHT - 37.0f - (hintLineCount - 1) * 12.0f, 0.5f, 0.4f, 0.4f,
++		         ScreenManager::colorSelection(), typingText);
+ 	}
+ 
+ 	const float SCREEN_HEIGHT = 240.0f;
+@@ -3394,6 +3508,46 @@
+ 	}
+ }
+ 
++void MessageScreen::openImagePicker() {
++	if (!Discord::DiscordClient::getInstance().canSendMessage(channelId)) {
++		ScreenManager::getInstance().showToast(TR("message.no_permission"));
++		return;
++	}
++	ScreenManager::getInstance().pushScreen(ScreenType::FILE_PICKER);
++}
++
++void MessageScreen::sendPickedImage(const std::string &path) {
++	auto &client = Discord::DiscordClient::getInstance();
++	if (!client.canSendMessage(channelId)) {
++		ScreenManager::getInstance().showToast(TR("message.no_permission"));
++		return;
++	}
++
++	const std::string fileName = Utils::File::baseName(path);
++	Discord::Message optimisticMsg =
++	    createOptimisticMessage(Core::I18n::format(TR("message.uploading_image"), fileName));
++	{
++		std::lock_guard<std::recursive_mutex> lock(messageMutex);
++		this->messages.push_back(optimisticMsg);
++		rebuildLayoutCache();
++		scrollToBottom();
++	}
++
++	client.sendFile(
++	    channelId, path, "", "",
++	    [this, token = aliveToken, pendingId = optimisticMsg.id](const Discord::Message &sentMsg, bool success,
++	                                                             int errorCode) {
++		    if (!*token) {
++			    return;
++		    }
++		    this->handleMessageSendResult(pendingId, sentMsg, success, errorCode);
++		    if (!success) {
++			    ScreenManager::getInstance().showToast(TR(errorCode == 413 ? "message.file_too_large" : "message.image_failed"));
++		    }
++	    },
++	    optimisticMsg.nonce);
++}
++
+ MessageScreen::KeyboardResult MessageScreen::runKeyboard(const std::string &hint, const std::string &initialText,
+                                                          bool multiline, int maxLength,
+                                                          const std::string &confirmLabel) {
+@@ -3470,6 +3624,11 @@
+ 		          revealedSpoilers.count(msg.id) ? "message.menu.hide_spoiler" : "message.menu.reveal_spoiler");
+ 	}
+ 
++	if (voiceAttachmentUrl(msg).size()) {
++		addOption("PlayVoice", Utils::VoiceMessagePlayer::getInstance().isActive() ? "message.menu.stop_voice"
++		                                                                            : "message.menu.play_voice");
++	}
++
+ 	if (msg.isEphemeral()) {
+ 		addOption("Dismiss", "message.menu.dismiss");
+ 	} else {
+@@ -3484,6 +3643,11 @@
+ 			addOption("Reply", "message.menu.reply");
+ 		}
+ 
++		// A message that is still being sent has no id on Discord's side yet, so it cannot be forwarded.
++		if (msg.id.substr(0, 8) != "pending_") {
++			addOption("Forward", "message.menu.forward");
++		}
++
+ 		if (isMine && canSend) {
+ 			addOption("Edit", "message.menu.edit");
+ 		}
+@@ -4325,9 +4489,11 @@
+ 		return;
+ 	}
+ 
+-	float callBtnX = reactBtnX - btnW - 8.0f;
++	// The call button sits above the reaction button.
++	float callBtnX = reactBtnX;
++	float callBtnY = btnY - btnH - 8.0f;
+ 
+-	drawRoundedRect(callBtnX, btnY, 0.54f, btnW, btnH, 8.0f, ScreenManager::colorBackgroundLight());
++	drawRoundedRect(callBtnX, callBtnY, 0.54f, btnW, btnH, 8.0f, ScreenManager::colorBackgroundLight());
+ 
+ 	C3D_Tex *callTex = UI::ImageManager::getInstance().getLocalImage("romfs:/discord-icons/phone-call.png");
+ 	if (callTex) {
+@@ -4336,7 +4502,7 @@
+ 		C2D_Image img = {callTex, &subtex};
+ 		C2D_ImageTint tint;
+ 		C2D_PlainImageTint(&tint, ScreenManager::colorText(), 1.0f);
+-		C2D_DrawImageAt(img, callBtnX + (btnW - iconSize) / 2.0f, btnY + (btnH - iconSize) / 2.0f, 0.55f, &tint,
++		C2D_DrawImageAt(img, callBtnX + (btnW - iconSize) / 2.0f, callBtnY + (btnH - iconSize) / 2.0f, 0.55f, &tint,
+ 		                iconSize / callTex->width, iconSize / callTex->height);
+ 	}
+ }
+diff -ruN /tmp/orig/TriCord-0.6.1/source/ui/screen_manager.cpp TriCord-0.6.1/source/ui/screen_manager.cpp
+--- a/TriCord-0.6.1/source/ui/screen_manager.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/ui/screen_manager.cpp	2026-11-30 08:46:36.781720413 +0000
+@@ -15,6 +15,7 @@
+ #include "ui/server_list_screen.h"
+ #include "ui/settings_screen.h"
+ #include "ui/text_measure_cache.h"
++#include "ui/file_picker_screen.h"
+ #include "ui/theme_manager_screen.h"
+ #include "utils/redraw.h"
+ #include "utils/utf8_utils.h"
+@@ -342,6 +343,9 @@
+ 	case ScreenType::THEME_MANAGER:
+ 		currentScreen = std::make_unique<ThemeManagerScreen>();
+ 		break;
++	case ScreenType::FILE_PICKER:
++		currentScreen = std::make_unique<FilePickerScreen>();
++		break;
+ 	}
+ 
+ 	if (currentScreen) {
+@@ -697,6 +701,7 @@
+ }
+ 
+ void ScreenManager::showToast(const std::string &message) {
++	std::lock_guard<std::mutex> lock(toastMutex);
+ 	toastMessage = message;
+ 	toastTimer = 120;
+ }
+@@ -723,7 +728,12 @@
+ }
+ 
+ void ScreenManager::drawToast() {
+-	float w = measureText(toastMessage, 0.5f, 0.5f) + 24.0f;
++	std::string message;
++	{
++		std::lock_guard<std::mutex> lock(toastMutex);
++		message = toastMessage;
++	}
++	float w = measureText(message, 0.5f, 0.5f) + 24.0f;
+ 	float h = 32.0f;
+ 	float x = (320.0f - w) / 2.0f;
+ 	float y = 180.0f;
+@@ -735,7 +745,7 @@
+ 	drawRoundedRect(x + 4, y + h - 2.0f, z + 0.01f, progressW, 1.5f, 0.75f, colorSelection());
+ 
+ 	C2D_SceneBegin(bottomTarget);
+-	drawCenteredText(y + 9.0f, z + 0.02f, 0.5f, 0.5f, colorWhite(), toastMessage, 320.0f);
++	drawCenteredText(y + 9.0f, z + 0.02f, 0.5f, 0.5f, colorWhite(), message, 320.0f);
+ }
+ 
+ void drawText(float x, float y, float z, float scaleX, float scaleY, u32 color, const std::string &rawText) {
+diff -ruN /tmp/orig/TriCord-0.6.1/source/ui/server_list_screen.cpp TriCord-0.6.1/source/ui/server_list_screen.cpp
+--- a/TriCord-0.6.1/source/ui/server_list_screen.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/ui/server_list_screen.cpp	2026-11-30 08:46:36.790445597 +0000
+@@ -1,4 +1,5 @@
+ #include "ui/server_list_screen.h"
++#include "ui/forward_request.h"
+ #include "core/config.h"
+ #include "core/i18n.h"
+ #include "discord/avatar_cache.h"
+@@ -26,9 +27,34 @@
+ constexpr float VOICE_BTN_X = 320.0f - VoiceControls::WIDTH - 10.0f;
+ } // namespace
+ 
++void ServerListScreen::onExit() {
++	// Leaving this screen by any route abandons a forward that was not sent.
++	ForwardRequest::clear();
++}
++
++void ServerListScreen::forwardTo(const Discord::Channel &channel) {
++	auto &client = Discord::DiscordClient::getInstance();
++	if (!client.canSendMessage(channel.id)) {
++		ScreenManager::getInstance().showToast(TR("message.no_permission"));
++		return;
++	}
++
++	const std::string fromChannel = ForwardRequest::channelId;
++	const std::string messageId = ForwardRequest::messageId;
++	ForwardRequest::clear();
++
++	client.forwardMessage(fromChannel, messageId, channel.id, [](bool success, int statusCode) {
++		ScreenManager::getInstance().showToast(TR(success ? "forward.done" : "forward.failed"));
++	});
++	ScreenManager::getInstance().returnToPreviousScreen();
++}
++
+ ServerListScreen::ServerListScreen()
+     : repeatTimer(0), lastKey(0), animationProgress(0.0f), loadingAngle(0.0f), animTimer(0.0f) {
+ 	Logger::log("ServerListScreen initialized");
++	if (ForwardRequest::active) {
++		ScreenManager::getInstance().showToast(TR("forward.choose"));
++	}
+ 
+ 	auto &sm = ScreenManager::getInstance();
+ 	selectedIndex = sm.getLastServerIndex();
+@@ -1248,7 +1274,14 @@
+ 			}
+ 		}
+ 
+-		if (kDown & KEY_X) {
++		// While choosing where to forward, B on the server list gives the forward up.
++		if ((kDown & KEY_B) && ForwardRequest::active) {
++			ForwardRequest::clear();
++			ScreenManager::getInstance().returnToPreviousScreen();
++			return;
++		}
++
++		if ((kDown & KEY_X) && !ForwardRequest::active) {
+ 			if (selectedIndex >= 0 && selectedIndex < (int)listItems.size()) {
+ 				const auto &item = listItems[selectedIndex];
+ 				if (!item.isFolder && !item.isDm) {
+@@ -1336,7 +1369,7 @@
+ 			if (voice.getState() == Discord::VoiceState::ESTABLISHED && !voice.isServerMuted()) {
+ 				voice.setMuted(!voice.isMuted());
+ 			}
+-		} else if (kDown & KEY_X) {
++		} else if ((kDown & KEY_X) && !ForwardRequest::active) {
+ 			if (selectedChannelIndex >= 0 && selectedChannelIndex < (int)sortedChannels.size()) {
+ 				const auto &ch = sortedChannels[selectedChannelIndex];
+ 				// DMs have no entry in the guild notification tree, so the menu has nothing to act on.
+@@ -1352,8 +1385,14 @@
+ 		} else if (kDown & KEY_A) {
+ 			if (selectedChannelIndex >= 0 && selectedChannelIndex < (int)sortedChannels.size()) {
+ 				const auto &ch = sortedChannels[selectedChannelIndex];
+-				if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 || ch.type == 1 ||
+-				    ch.type == 3) {
++				if (ForwardRequest::active) {
++					// Only channels that hold text messages can receive a forward.
++					if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 ||
++					    ch.type == 1 || ch.type == 3) {
++						forwardTo(ch);
++					}
++				} else if (ch.type == 0 || ch.type == 5 || ch.type == 10 || ch.type == 11 || ch.type == 12 ||
++				           ch.type == 1 || ch.type == 3) {
+ 					Discord::DiscordClient::getInstance().setSelectedChannelId(ch.id);
+ 					ScreenManager::getInstance().pushScreen(ScreenType::MESSAGES);
+ 				} else if (ch.type == 15) {
+diff -ruN /tmp/orig/TriCord-0.6.1/source/utils/file_utils.cpp TriCord-0.6.1/source/utils/file_utils.cpp
+--- a/TriCord-0.6.1/source/utils/file_utils.cpp	2026-11-03 14:54:21.000000000 +0000
++++ b/TriCord-0.6.1/source/utils/file_utils.cpp	2026-11-30 08:43:54.931896719 +0000
+@@ -1,4 +1,5 @@
+ #include "utils/file_utils.h"
++#include <cctype>
+ #include <cstdio>
+ #include <vector>
+ 
+@@ -62,5 +63,63 @@
+ 	return true;
+ }
+ 
++std::string baseName(const std::string &path) {
++	const size_t slash = path.find_last_of('/');
++	return slash == std::string::npos ? path : path.substr(slash + 1);
++}
++
++namespace {
++
++// The lower-case extension of the file name, or "" if there is none.
++std::string extensionOf(const std::string &path) {
++	const size_t dot = path.find_last_of('.');
++	if (dot == std::string::npos || path.find('/', dot) != std::string::npos) {
++		return "";
++	}
++	std::string ext = path.substr(dot + 1);
++	for (char &c : ext) {
++		c = (char)tolower((unsigned char)c);
++	}
++	return ext;
++}
++
++} // namespace
++
++std::string videoMimeType(const std::string &path) {
++	const std::string ext = extensionOf(path);
++	if (ext == "mp4" || ext == "m4v") {
++		return "video/mp4";
++	}
++	if (ext == "mov") {
++		return "video/quicktime";
++	}
++	if (ext == "webm") {
++		return "video/webm";
++	}
++	return "";
++}
++
++std::string uploadMimeType(const std::string &path) {
++	const std::string image = imageMimeType(path);
++	return image.empty() ? videoMimeType(path) : image;
++}
++
++std::string imageMimeType(const std::string &path) {
++	const std::string ext = extensionOf(path);
++	if (ext == "png") {
++		return "image/png";
++	}
++	if (ext == "jpg" || ext == "jpeg") {
++		return "image/jpeg";
++	}
++	if (ext == "gif") {
++		return "image/gif";
++	}
++	if (ext == "webp") {
++		return "image/webp";
++	}
++	return "";
++}
++
+ } // namespace File
+ } // namespace Utils
+diff -ruN /tmp/orig/TriCord-0.6.1/source/utils/ogg_opus.cpp TriCord-0.6.1/source/utils/ogg_opus.cpp
+--- a/TriCord-0.6.1/source/utils/ogg_opus.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/source/utils/ogg_opus.cpp	2026-11-30 12:13:23.972285085 +0000
+@@ -0,0 +1,151 @@
++#include "utils/ogg_opus.h"
++#include <algorithm>
++#include <cstring>
++#include <opus.h>
++
++namespace Utils {
++
++OggOpusReader::~OggOpusReader() {
++	if (decoder) {
++		opus_decoder_destroy(decoder);
++	}
++}
++
++bool OggOpusReader::open(const std::string &data, int rate) {
++	bytes = reinterpret_cast<const uint8_t *>(data.data());
++	size = data.size();
++	sampleRate = rate;
++	pos = 0;
++	segmentCount = 0;
++	segmentIndex = 0;
++	packetIndex = 0;
++	finished = false;
++
++	// The first packet is "OpusHead": version, channel count, pre-skip, input rate, gain, mapping family.
++	if (!nextPacket() || packet.size() < 19 || memcmp(packet.data(), "OpusHead", 8) != 0) {
++		return false;
++	}
++	channels = packet[9];
++	// Only plain mono or stereo is supported, which is what Discord produces.
++	if ((channels != 1 && channels != 2) || packet[18] != 0) {
++		return false;
++	}
++	skip = (packet[10] | (packet[11] << 8)) * sampleRate / 48000;
++
++	int err = 0;
++	decoder = opus_decoder_create(sampleRate, channels, &err);
++	if (!decoder || err != OPUS_OK) {
++		decoder = nullptr;
++		return false;
++	}
++	// The longest frame Opus can produce is 120 ms.
++	maxFrameSamples = sampleRate * 120 / 1000;
++	frame.assign((size_t)maxFrameSamples * channels, 0);
++
++	// The second packet is "OpusTags", which holds nothing we need.
++	if (!nextPacket()) {
++		return false;
++	}
++	return true;
++}
++
++bool OggOpusReader::readPageHeader() {
++	if (pos + 27 > size || memcmp(bytes + pos, "OggS", 4) != 0) {
++		return false;
++	}
++	const uint8_t headerType = bytes[pos + 5];
++	const size_t count = bytes[pos + 26];
++	if (pos + 27 + count > size) {
++		return false;
++	}
++	size_t pageBytes = 0;
++	for (size_t i = 0; i < count; i++) {
++		pageBytes += bytes[pos + 27 + i];
++	}
++	if (pos + 27 + count + pageBytes > size) {
++		return false; // a truncated last page
++	}
++
++	segments = bytes + pos + 27;
++	segmentCount = count;
++	segmentIndex = 0;
++	dataPos = pos + 27 + count;
++	pos = dataPos + pageBytes;
++
++	// Bit 0 marks a page that continues a packet from the page before; any other page starts fresh.
++	if (!(headerType & 0x01)) {
++		packet.clear();
++	}
++	return true;
++}
++
++// Fills `packet` with the next complete packet. Returns false at the end of the file.
++bool OggOpusReader::nextPacket() {
++	if (finished) {
++		return false;
++	}
++	packet.clear();
++	for (;;) {
++		if (segmentIndex >= segmentCount) {
++			if (!readPageHeader()) {
++				finished = true;
++				return false;
++			}
++			continue;
++		}
++		const size_t length = segments[segmentIndex++];
++		packet.insert(packet.end(), bytes + dataPos, bytes + dataPos + length);
++		dataPos += length;
++		// A segment shorter than 255 bytes ends the packet.
++		if (length < 255) {
++			packetIndex++;
++			return true;
++		}
++	}
++}
++
++// Decodes one audio packet into `leftover`. Returns false at the end of the file.
++bool OggOpusReader::decodePacket() {
++	if (!nextPacket()) {
++		return false;
++	}
++	const int decoded =
++	    opus_decode(decoder, packet.data(), (opus_int32)packet.size(), frame.data(), maxFrameSamples, 0);
++	if (decoded < 0) {
++		return true; // skip a damaged packet and keep going
++	}
++
++	leftover.clear();
++	leftoverPos = 0;
++	for (int i = 0; i < decoded; i++) {
++		int value = frame[(size_t)i * channels];
++		if (channels == 2) {
++			value = (value + frame[(size_t)i * 2 + 1]) / 2;
++		}
++		if (skip > 0) {
++			skip--;
++			continue;
++		}
++		leftover.push_back((int16_t)value);
++	}
++	return true;
++}
++
++size_t OggOpusReader::read(int16_t *out, size_t maxSamples) {
++	size_t written = 0;
++	while (written < maxSamples && decoder) {
++		if (leftoverPos < leftover.size()) {
++			const size_t count = std::min(maxSamples - written, leftover.size() - leftoverPos);
++			memcpy(out + written, leftover.data() + leftoverPos, count * sizeof(int16_t));
++			leftoverPos += count;
++			written += count;
++			continue;
++		}
++		if (!decodePacket()) {
++			break;
++		}
++	}
++	return written;
++}
++
++} // namespace Utils
+diff -ruN /tmp/orig/TriCord-0.6.1/source/utils/voice_message_player.cpp TriCord-0.6.1/source/utils/voice_message_player.cpp
+--- a/TriCord-0.6.1/source/utils/voice_message_player.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/TriCord-0.6.1/source/utils/voice_message_player.cpp	2026-11-30 12:14:09.230012040 +0000
+@@ -0,0 +1,200 @@
++#include "utils/voice_message_player.h"
++#include "log.h"
++#include "network/network_manager.h"
++#include "utils/ogg_opus.h"
++#include "utils/system_utils.h"
++#include <cstring>
++
++namespace Utils {
++
++namespace {
++
++// libctru channels 0 and 1 belong to voice calls and the sound effects.
++constexpr int NDSP_CHANNEL = 2;
++// A voice message is about 3 KB per second, so these limits are generous.
++constexpr size_t MAX_DOWNLOAD_BYTES_NEW = 4 * 1024 * 1024;
++constexpr size_t MAX_DOWNLOAD_BYTES_OLD = 2 * 1024 * 1024;
++constexpr size_t DECODE_STACK = 64 * 1024;
++constexpr s64 WAIT_NANOSECONDS = 30LL * 1000 * 1000;
++
++bool isBusy(const ndspWaveBuf &buf) { return buf.status == NDSP_WBUF_QUEUED || buf.status == NDSP_WBUF_PLAYING; }
++
++} // namespace
++
++VoiceMessagePlayer &VoiceMessagePlayer::getInstance() {
++	static VoiceMessagePlayer instance;
++	return instance;
++}
++
++VoiceMessagePlayer::~VoiceMessagePlayer() {
++	// At exit, tell the decode thread to give up, since the DSP will never free its buffers.
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		generation++;
++	}
++	decodeThread.join();
++}
++
++void VoiceMessagePlayer::setError(const char *key) {
++	std::lock_guard<std::mutex> lock(mutex);
++	errorKey = key;
++}
++
++// The ring is one linear-memory block, split into RING_SIZE chunks. It is made once and kept.
++bool VoiceMessagePlayer::prepareRing() {
++	if (!ring) {
++		ring = static_cast<int16_t *>(linearAlloc((size_t)RING_SIZE * CHUNK_SAMPLES * sizeof(int16_t)));
++	}
++	return ring != nullptr;
++}
++
++void VoiceMessagePlayer::play(const std::string &url) {
++	unsigned myGeneration;
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if (channelReady) {
++			ndspChnWaveBufClear(NDSP_CHANNEL);
++		}
++		errorKey.clear();
++		downloading = true;
++		myGeneration = ++generation;
++	}
++
++	const size_t maxBytes = System::isNew3DS() ? MAX_DOWNLOAD_BYTES_NEW : MAX_DOWNLOAD_BYTES_OLD;
++
++	Network::NetworkManager::getInstance().enqueue(
++	    url, "GET", "", Network::RequestPriority::INTERACTIVE,
++	    [this, myGeneration, maxBytes](Network::HttpResponse &resp) {
++		    const bool downloaded = resp.success && resp.statusCode < 400 && resp.body.size() <= maxBytes;
++
++		    {
++			    std::lock_guard<std::mutex> lock(mutex);
++			    if (myGeneration != generation) {
++				    return; // stopped or replaced while downloading
++			    }
++			    downloading = false;
++			    if (!downloaded) {
++				    Logger::log("Voice message failed: status %ld, %zu bytes", resp.statusCode, resp.body.size());
++				    errorKey = "message.voice_failed";
++				    return;
++			    }
++			    decoding = true;
++		    }
++
++		    // Decoding is slow on the Old 3DS, so it runs on its own thread and not on the network thread,
++		    // which would stall every other request while it worked.
++		    auto data = std::make_shared<std::string>(std::move(resp.body));
++		    decodeThread.start([this, data, myGeneration] { decodeLoop(data, myGeneration); }, 3, DECODE_STACK, true);
++	    });
++}
++
++void VoiceMessagePlayer::decodeLoop(std::shared_ptr<std::string> data, unsigned myGeneration) {
++	OggOpusReader reader;
++	const bool usable = reader.open(*data, SAMPLE_RATE) && prepareRing();
++
++	{
++		std::lock_guard<std::mutex> lock(mutex);
++		if (myGeneration != generation) {
++			return;
++		}
++		if (!usable) {
++			Logger::log("Voice message is not a supported Ogg Opus file");
++			errorKey = "message.voice_unsupported";
++			decoding = false;
++			return;
++		}
++
++		// Start from a clean channel, since an earlier message may have left things queued.
++		ndspChnReset(NDSP_CHANNEL);
++		ndspChnSetInterp(NDSP_CHANNEL, NDSP_INTERP_LINEAR);
++		ndspChnSetRate(NDSP_CHANNEL, (float)SAMPLE_RATE);
++		ndspChnSetFormat(NDSP_CHANNEL, NDSP_FORMAT_MONO_PCM16);
++		float mix[12];
++		memset(mix, 0, sizeof(mix));
++		mix[0] = 1.0f;
++		mix[1] = 1.0f;
++		ndspChnSetMix(NDSP_CHANNEL, mix);
++		memset(waveBufs, 0, sizeof(waveBufs));
++		channelReady = true;
++	}
++
++	size_t totalSamples = 0;
++	const size_t maxSamples = (size_t)SAMPLE_RATE * MAX_SECONDS;
++	int slot = 0;
++
++	while (totalSamples < maxSamples) {
++		// Wait for the DSP to finish with this chunk's buffer before decoding over it.
++		for (;;) {
++			{
++				std::lock_guard<std::mutex> lock(mutex);
++				if (myGeneration != generation) {
++					return;
++				}
++				if (!isBusy(waveBufs[slot])) {
++					break;
++				}
++			}
++			svcSleepThread(WAIT_NANOSECONDS);
++		}
++
++		int16_t *chunk = ring + (size_t)slot * CHUNK_SAMPLES;
++		const size_t count = reader.read(chunk, CHUNK_SAMPLES);
++		if (count == 0) {
++			break;
++		}
++
++		std::lock_guard<std::mutex> lock(mutex);
++		if (myGeneration != generation) {
++			return;
++		}
++		DSP_FlushDataCache(chunk, count * sizeof(int16_t));
++		ndspWaveBuf &buf = waveBufs[slot];
++		memset(&buf, 0, sizeof(buf));
++		buf.data_vaddr = chunk;
++		buf.nsamples = (u32)count;
++		ndspChnWaveBufAdd(NDSP_CHANNEL, &buf);
++
++		totalSamples += count;
++		slot = (slot + 1) % RING_SIZE;
++	}
++
++	std::lock_guard<std::mutex> lock(mutex);
++	if (myGeneration == generation) {
++		decoding = false;
++	}
++}
++
++void VoiceMessagePlayer::stop() {
++	std::lock_guard<std::mutex> lock(mutex);
++	generation++;
++	downloading = false;
++	decoding = false;
++	if (channelReady) {
++		ndspChnWaveBufClear(NDSP_CHANNEL);
++	}
++}
++
++bool VoiceMessagePlayer::isActive() {
++	std::lock_guard<std::mutex> lock(mutex);
++	if (downloading || decoding) {
++		return true;
++	}
++	if (!channelReady) {
++		return false;
++	}
++	for (const ndspWaveBuf &buf : waveBufs) {
++		if (isBusy(buf)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++std::string VoiceMessagePlayer::takeError() {
++	std::lock_guard<std::mutex> lock(mutex);
++	std::string key = std::move(errorKey);
++	errorKey.clear();
++	return key;
++}
++
++} // namespace Utils
