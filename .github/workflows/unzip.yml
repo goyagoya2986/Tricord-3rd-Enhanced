@@ -10,41 +10,21 @@ jobs:
         with:
           fetch-depth: 0
       - run: |
-          # 1. 過去コミット(0e3311d)またはZIPからパッチ5個を復元
-          git checkout 0e3311d -- "*.patch" || true
-          for z in *.zip; do
-            [ -e "$z" ] || continue
-            unzip -o "$z" -d tmp_patch
-            find tmp_patch -name "*.patch" -exec mv -f {} . \;
-            rm -rf tmp_patch "$z"
-          done
+          # 1. 過去コミットから最新の tricord-0.7.8.patch を取り出す
+          git checkout 0e3311d -- tricord-0.7.8.patch
 
-          # 2. 0.7.4 〜 0.7.8 のパッチを順番に適用（-p1 と -p0 を自動判定）
-          for p in tricord-0.7.4.patch tricord-0.7.5.patch tricord-0.7.6.patch tricord-0.7.7.patch tricord-0.7.8.patch; do
-            echo "=== Applying $p ==="
-            if [ ! -f "$p" ]; then
-              echo "ERROR: $p not found!"
-              exit 1
-            fi
-            if patch -p1 --dry-run < "$p" >/dev/null 2>&1; then
-              patch -p1 < "$p"
-            elif patch -p0 --dry-run < "$p" >/dev/null 2>&1; then
-              patch -p0 < "$p"
-            else
-              echo "FAILED to apply $p! Details:"
-              patch -p1 --dry-run < "$p" || true
-              exit 1
-            fi
-          done
+          # 2. パス2階層(-p2)を削って v0.7.8 パッチを適用
+          echo "=== Applying tricord-0.7.8.patch with -p2 ==="
+          patch -p2 < tricord-0.7.8.patch
 
-          # 3. 終わったパッチファイルを削除し、AppInfoのバージョンを確認
-          rm -f tricord-0.7.*.patch
+          # 3. パッチファイルを削除し、AppInfoのバージョンを確認
+          rm -f tricord-0.7.*.patch *.zip
           echo "=== Current AppInfo ==="
-          cat resources/AppInfo || true
+          cat resources/AppInfo
 
           # 4. コミット＆プッシュ
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add .
-          git commit -m "Properly apply patches up to v0.7.8"
+          git commit -m "Apply v0.7.8 patch cleanly"
           git push
