@@ -22,14 +22,19 @@ jobs:
 
       - name: Install CIA tools (bannertool & makerom)
         run: |
-          apt-get update && apt-get install -y git cmake build-essential
-          git clone --recursive https://github.com /tmp/bannertool
-          make -C /tmp/bannertool -j$(nproc)
-          install -m 755 /tmp/bannertool/output/linux-x86_64/bannertool /usr/local/bin/bannertool
-          git clone https://github.com /tmp/Project_CTR
-          make -C /tmp/Project_CTR/makerom -j$(nproc) deps
-          make -C /tmp/Project_CTR/makerom -j$(nproc)
-          install -m 755 /tmp/Project_CTR/makerom/bin/makerom /usr/local/bin/makerom
+          apt-get update && apt-get install -y curl unzip cmake build-essential
+          curl -sL https://github.com -o /tmp/bt.zip
+          unzip -q /tmp/bt.zip -d /tmp/bt
+          curl -sL https://github.com -o /tmp/btools.zip
+          unzip -q /tmp/btools.zip -d /tmp/btools
+          cp -rf /tmp/btools/buildtools-master/* /tmp/bt/bannertool-master/buildtools/
+          make -C /tmp/bt/bannertool-master -j$(nproc)
+          install -m 755 /tmp/bt/bannertool-master/output/linux-x86_64/bannertool /usr/local/bin/bannertool
+          curl -sL https://github.com -o /tmp/ctr.zip
+          unzip -q /tmp/ctr.zip -d /tmp/ctr
+          make -C /tmp/ctr/Project_CTR-master/makerom -j$(nproc) deps
+          make -C /tmp/ctr/Project_CTR-master/makerom -j$(nproc)
+          install -m 755 /tmp/ctr/Project_CTR-master/makerom/bin/makerom /usr/local/bin/makerom
 
       - name: Build 3DSX and CIA
         run: |
