@@ -1,0 +1,120 @@
+diff --git a/include/ui/message_screen.h b/include/ui/message_screen.h
+--- a/include/ui/message_screen.h
++++ b/include/ui/message_screen.h
+@@ -248,6 +248,7 @@
+ 	void openKeyboard();
+ 	void openImagePicker();
+ 	void sendPickedImage(const std::string &path);
+ 	void showMessageOptions();
++	void jumpToMessage(const std::string &messageId);
+ 
+ 	void scrollToBottom();
+ 	void rebuildLayoutCache();
+diff --git a/source/ui/message_screen.cpp b/source/ui/message_screen.cpp
+--- a/source/ui/message_screen.cpp
++++ b/source/ui/message_screen.cpp
+@@ -879,6 +879,14 @@
+ 				return;
+ 			}
+ 
++			if (action == "JumpToReply") {
++				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
++					jumpToMessage(messages[selectedIndex].referencedMessageId);
++				}
++				return;
++			}
++
+ 			if (action == "Forward") {
+ 				if (selectedIndex >= 0 && selectedIndex < (int)messages.size()) {
+ 					ForwardRequest::begin(channelId, messages[selectedIndex].id);
+@@ -4130,6 +4138,48 @@
+ 	isMenuOpen = true;
+ 	menuIndex = 0;
+ }
+ 
++// Select a reply's source in the current history. If it is outside the loaded
++// window, fetch it by ID and insert it in chronological order.
++void MessageScreen::jumpToMessage(const std::string &messageId) {
++	if (messageId.empty()) {
++		return;
++	}
++
++	{
++		std::lock_guard<std::recursive_mutex> lock(messageMutex);
++		for (size_t i = 0; i < messages.size(); ++i) {
++			if (messages[i].id == messageId) {
++				selectedIndex = (int)i;
++				ensureSelectionVisible();
++				Utils::requestRedraw();
++				return;
++			}
++		}
++	}
++
++	Discord::DiscordClient::getInstance().fetchMessage(
++	    channelId, messageId, [this, token = aliveToken, messageId](const std::optional<Discord::Message> &fetched) {
++		    if (!*token) {
++			    return;
++		    }
++		    std::lock_guard<std::recursive_mutex> lock(messageMutex);
++		    if (!fetched || fetched->id != messageId || fetched->channelId != channelId) {
++			    ScreenManager::getInstance().showToast(TR("message.reply_source_missing"));
++			    return;
++		    }
++		    auto existing = std::find_if(messages.begin(), messages.end(), [&](const Discord::Message &msg) {
++			    return msg.id == messageId;
++		    });
++		    if (existing == messages.end()) {
++			    auto position = std::find_if(messages.begin(), messages.end(), [&](const Discord::Message &msg) {
++				    return MessageUtils::isNewerSnowflake(msg.id, messageId);
++			    });
++			    position = messages.insert(position, *fetched);
++			    rebuildLayoutCache();
++			    selectedIndex = (int)std::distance(messages.begin(), position);
++		    } else {
++			    selectedIndex = (int)std::distance(messages.begin(), existing);
++		    }
++		    ensureSelectionVisible();
++		    Utils::requestRedraw();
++	    });
++}
++
+ std::string MessageScreen::getLatestRealMessageId() const {
+ 	for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+ 		if (it->id.substr(0, 8) != "pending_" && !it->isEphemeral()) {
+@@ -4070,6 +4120,10 @@
+ 		if (canSend) {
+ 			addOption("Reply", "message.menu.reply");
+ 			addOption("Expressions", "message.menu.expressions");
+ 			addOption("SendEmoji", "message.menu.send_emoji");
+ 		}
++		if (!msg.referencedMessageId.empty() && msg.referencedMessageId.substr(0, 8) != "pending_") {
++			addOption("JumpToReply", "message.menu.jump_to_reply");
++		}
+ 
+ 		// A message that is still being sent has no id on Discord's side yet, so it cannot be forwarded.
+ 		if (msg.id.substr(0, 8) != "pending_") {
+diff --git a/romfs/lang/en_US.json b/romfs/lang/en_US.json
+--- a/romfs/lang/en_US.json
++++ b/romfs/lang/en_US.json
+@@ -159,6 +159,7 @@
+     "message.menu.edit": "Edit",
+     "message.menu.hide_spoiler": "Hide Spoiler",
+     "message.menu.react": "Add Reaction",
++    "message.menu.jump_to_reply": "Jump to reply",
+     "message.menu.reply": "Reply",
+     "message.menu.retry": "Retry Loading",
+     "message.menu.reveal_spoiler": "Reveal Spoiler",
++    "message.reply_source_missing": "Could not find the message being replied to.",
+diff --git a/romfs/lang/ja_JP.json b/romfs/lang/ja_JP.json
+--- a/romfs/lang/ja_JP.json
++++ b/romfs/lang/ja_JP.json
+@@ -159,6 +159,7 @@
+     "message.menu.edit": "編集",
+     "message.menu.hide_spoiler": "スポイラーを隠す",
+     "message.menu.react": "Add Reaction",
++    "message.menu.jump_to_reply": "返信元へ移動",
+     "message.menu.reply": "返信",
+     "message.menu.retry": "再読み込み",
+     "message.menu.reveal_spoiler": "スポイラーを表示",
++    "message.reply_source_missing": "返信元のメッセージが見つかりませんでした。",
