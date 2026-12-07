@@ -7,11 +7,14 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - run: |
-          # 1. アップしたZIPから .patch ファイルだけ全部取り出してZIPを消す
+          # 1. 過去コミット(0e3311d)またはZIPからパッチ5個を復元
+          git checkout 0e3311d -- "*.patch" || true
           for z in *.zip; do
             [ -e "$z" ] || continue
-            unzip -o "$z" "*.patch" -d tmp_patch
+            unzip -o "$z" -d tmp_patch
             find tmp_patch -name "*.patch" -exec mv -f {} . \;
             rm -rf tmp_patch "$z"
           done
