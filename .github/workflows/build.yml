@@ -20,14 +20,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install required 3DS libraries
+      - name: Install required 3DS libraries and CIA tools
         run: |
           dkp-pacman -Syu --noconfirm --needed 3ds-opusfile 3ds-libopus
+          apt-get update && apt-get install -y wget unzip
+          wget -q https://github.com -O /tmp/bannertool.zip
+          unzip -q /tmp/bannertool.zip -d /tmp/bt
+          install -m 755 /tmp/bt/linux-x86_64/bannertool /usr/local/bin/bannertool
+          wget -q https://github.com -O /tmp/makerom.zip
+          unzip -q /tmp/makerom.zip -d /tmp/mr
+          install -m 755 /tmp/mr/makerom /usr/local/bin/makerom
 
       - name: Build 3DSX and CIA
         run: |
           make -j$(nproc)
-          if [ -f Makefile ] && grep -q "^cia:" Makefile; then
+          if grep -q "^cia:" Makefile; then
             make cia
           fi
 
